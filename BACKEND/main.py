@@ -22,6 +22,7 @@ from identidad.rutas import router as router_identidad
 from pedidos import router as router_pedidos
 from mesa_dudas import router as router_mesa_dudas
 from obras import planos_vigentes, router as router_obras
+from plano.asistido.rutas import router as router_asistido
 from plano.confirmacion import router as router_confirmacion
 from plano.extractor import router as router_extractor
 from visor import router as router_visor
@@ -251,6 +252,7 @@ app.include_router(router_obras)  # Etapa 2 · T4n: crear obra, planos y datos d
 app.include_router(router_visor)  # Etapa 2 · T5n: visor del vectorial y recuadros
 app.include_router(router_extractor)  # Etapa 2 · T6n: extractor de las tablas de aplicación del vectorial
 app.include_router(router_confirmacion)  # Etapa 2 · T7n: confirmación de los datos extraídos del plano
+app.include_router(router_asistido)  # Lectura asistida con IA (Gemini API / Modo B y confirmación por lote)
 app.include_router(router_visitas_obra)  # Etapa 2 · T4v: subir visita o conectar la obra con Dropbox
 app.include_router(router_equivalencias_nivel)  # Etapa 7 · T6: equivalencia nivel de la visita -> rango impreso
 app.include_router(router_cabecera_propuesta)  # Etapa 7 · T7: cabecera propuesta desde STP entregados (solo lectura)

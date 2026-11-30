@@ -111,15 +111,38 @@ Si además pones un `valor`, tiene que ser igual al que calcula el programa.
 | `campos.h_m` | la cota del lado **vertical** de la sección dibujada |
 | `campos.acero_longitudinal` | el rótulo de las barras, como `36∅1"` |
 | `campos.estribos` | el rótulo del estribo con su separación, como `9 EST. ∅3/8" @0.10` (con `partes` si está en dos textos) |
+| `campos.fc` | resistencia `f'c` en kg/cm² (entero como `280` o `350`, con o sin `kg/cm2`), **solo si está impresa** para esa columna/tramo en la hoja; si viene en MPa, psi u otra unidad o no está impresa, `null` con duda (no conviertas) |
+| `campos.barras_cara_x` | cantidad entera de barras en la cara **horizontal** X (incluyendo las 2 esquinas), solo si está impresa o claramente contable en el dibujo (si se cuenta en el dibujo sin texto, usa evidencia `zona`); si no, `null` con duda |
+| `campos.barras_cara_y` | cantidad entera de barras en la cara **vertical** Y (incluyendo las 2 esquinas), solo si está impresa o claramente contable en el dibujo (si se cuenta en el dibujo sin texto, usa evidencia `zona`); si no, `null` con duda |
 
 Trampas conocidas:
 1. Las cotas del despiece del estribo (`1.42`, `0.52`) están al lado de las de la sección (`1.50`, `0.60`). Las de la sección acotan el contorno de concreto, que es más grande. Si dudas, `null` con duda.
 2. No ordenes b y h por tamaño: van según el dibujo.
 3. Si la sección solo viene en un texto como `0.60X1.50`, propón `campos.seccion` con ese texto y deja `b_m` y `h_m` en `null`, con la duda «sección impresa como b X h en un solo texto».
 4. No supongas que todas las columnas tienen los mismos rangos.
-5. Cuenta las barras dibujadas y compáralas con el rótulo. Va en `comprobaciones` con `"cuadra"` o `"no cuadra"`, y si no cuadra abre además una duda.
+5. Cuenta las barras dibujadas y compáralas con el rótulo (y si propones `barras_cara_x` y `barras_cara_y`, comprueba que `2*(x + y) - 4` coincida con el total de `acero_longitudinal`). Va en `comprobaciones` con `"cuadra"` o `"no cuadra"`, y si no cuadra abre además una duda.
 
-**Otros tipos** (losas, muros, pórticos, fundaciones) todavía no tienen instrucciones: **no los propongas**. Si la hoja los trae, anótalo en `dudas_hoja`: «La hoja trae <tipo>; queda para su apartado».
+## Muros: MURO H.A. y MURO DE CONTENCION
+- Usa `"tipo_elemento": "MURO H.A."` para muros estructurales / pantallas / muros de corte de hormigón armado, y `"tipo_elemento": "MURO DE CONTENCION"` para muros de contención / sótano / lindero que retienen terreno. Si el plano no deja claro cuál de los dos es, anótalo en `dudas`.
+- **Un elemento por tramo de nivel:** si el muro varía por rango de niveles (p. ej. `FUNDACIONES @ E-3`, `E-3 @ TECHO`), propón un elemento por cada tramo impreso. Nunca copies valores de un tramo a otro.
+- **Ejes:** solo si están impresos en el mismo dibujo o cuadro del muro; si no, `ejes` va con `null` y su duda.
+- **Claves planas en `campos`:** escribe `"alma.ASV"` y `"alma.ASH"` como claves directas dentro de `"campos"` (p. ej. `"campos": {"espesor": ..., "alma.ASV": ..., "alma.ASH": ...}`), **no** como objetos anidados.
+
+| Dato | Qué es |
+|---|---|
+| `id_elemento` | el ID impreso del muro (por ejemplo `M1`, `M-1`, `MC1`, `MURO 1`) |
+| `nivel_rango` | el nivel o rango impreso del tramo del muro, **tal cual** y con sus espacios |
+| `campos.espesor` | el espesor del muro en metros (si viene en cm, usa `conversion` con `cm_a_m`) |
+| `campos.longitud` | la longitud del muro en metros, o `"ala1 + ala2"` (números en metros separados por `+`, p. ej. `"3.80 + 3.85"`) si es un muro en L/U/T acotado por alas; si las cotas están en textos separados sin `+`, usa `conversion` con `suma` (o `null` con duda si hay duda sobre solapes/esquinas) |
+| `campos.alma.ASV` | el acero vertical del alma tal como está impreso (p. ej. `∅1/2" @0.15 A/C` o el rótulo del plano); si el plano trae caras distintas (interior ≠ exterior), anótalo en `dudas` y no asumas simetría |
+| `campos.alma.ASH` | el acero horizontal del alma tal como está impreso; si las dos caras difieren, anótalo en `dudas` y no asumas simetría |
+| `campos.fc` | resistencia `f'c` en kg/cm² (entero como `280` o `350`), solo si está impresa para ese muro/tramo en la hoja; si viene en otra unidad o no está impresa, `null` con duda |
+
+Trampas conocidas en muros:
+1. No mezcles el acero de los **elementos de borde** (extremos confinados o columnas embebidas del muro) dentro de `alma.ASV` o `alma.ASH`. Si hay elementos de borde impresos, anótalos en `dudas` del elemento sin ponerlos en el alma.
+2. En muros en L, U o T, nunca sumes mentalmente las alas: cita `"ala1 + ala2"` solo si así aparece (con `+` impreso) o pide la suma exacta mediante `conversion` con `suma`; si existe ambigüedad en los encuentros de alas, deja `campos.longitud` en `null` con duda.
+
+**Otros tipos** (vigas, losas, pórticos, fundaciones) todavía no tienen instrucciones: **no los propongas**. Si la hoja los trae, anótalo en `dudas_hoja`: «La hoja trae <tipo>; queda para su apartado».
 
 ## Antes de entregar
 - Cada cita existe en `textos.txt` de **esa** hoja.

@@ -107,6 +107,7 @@
       abrirDatos: function () { this.datosObra = true; },
       cerrarDatos: function () { this.datosObra = false; },
       datosGuardados: function () { this.leerDudas(); },
+      actualizadoIA: function () { C.visor.olvidar(this.obra.id); this.leerDudas(); this.$emit('actualizar'); },
       abrirDatosDesdeAviso: function () { this.datosObra = true; },
       cerrarEditor: function () {
         if (C.rutas.vinoDeDentro) { C.rutas.vinoDeDentro = false; history.back(); }
@@ -180,6 +181,8 @@
           </div>
           <p v-if="!hayPlano" id="pp-conf-motivo" class="ayuda" data-confirmar-sin-plano>No disponible: esta obra no tiene plano vigente. Sube el vectorial y el sellado para poder confirmar sus datos.</p>
         </section>
+
+        <AsistidoIA v-if="hayPlano" :obra="obra" :plano-id="pv && pv.id" @actualizar="actualizadoIA"/>
 
         <section v-if="conConfirmar && !hayPlano" class="caja" aria-labelledby="pp-sc" data-confirmar-sin-plano-pantalla>
           <div class="caja-cabeza"><h2 id="pp-sc">Confirmar datos del plano</h2></div>
