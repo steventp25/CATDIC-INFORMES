@@ -15,6 +15,10 @@ import config
 import database
 from reglas_ingenieria import PENDIENTE
 
+# Suite S1: archivo .db, respaldos con la API de SQLite y migraciones de bases viejas. En PostgreSQL el esquema
+# nace completo (bd/esquema_postgres.sql) y su equivalencia la comprueba test_bd_capa.py::test_bd_esquema_igual.
+pytestmark = pytest.mark.solo_sqlite
+
 BD_REAL = Path(__file__).resolve().parent.parent / "catdic_local.db"
 
 TABLAS_ESPERADAS = {

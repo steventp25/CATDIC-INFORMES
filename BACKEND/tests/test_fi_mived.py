@@ -3,6 +3,7 @@
 # Los FI sintéticos reproducen la GEOMETRÍA medida en el reconocimiento de T0b (rótulo "Nivel a inspeccionar"
 # en la línea base 130,1; "Fecha" en 401,3; filas con "Sí" en x≈525 y su caja de ≈48×9 pt en x≈505; sección
 # de Observaciones y de firmas en la última hoja; firma = anotación Square). Todo # SINTÉTICO.
+import bd
 import hashlib
 import io
 import re
@@ -666,10 +667,10 @@ def test_auditoria_de_la_escritura_con_el_usuario_que_ejecuta(entorno, existente
     import sqlite3
     r = _llamar(entorno, existente=existente)
     assert r["ok"]
-    conn = sqlite3.connect(config.obtener_db_path())
+    conn = bd.conectar(config.obtener_db_path(), 15.0)
     fila = conn.execute("SELECT usuario, accion FROM auditoria WHERE modulo='GENERADORES'").fetchone()
     conn.close()
-    assert fila == ("prueba", "GUARDAR_PDF")
+    assert tuple(fila) == ("prueba", "GUARDAR_PDF")
 
 
 # ---------- Ningún dato fijo ----------

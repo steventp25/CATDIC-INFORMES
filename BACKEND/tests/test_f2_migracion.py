@@ -10,7 +10,9 @@ import database
 import migracion_fundacion
 from f2_ayudas import filas
 
-pytestmark = pytest.mark.seguridad_real
+# Suite S1: archivo .db, respaldos con la API de SQLite y migraciones de bases viejas. En PostgreSQL el esquema
+# nace completo (bd/esquema_postgres.sql) y su equivalencia la comprueba test_bd_capa.py::test_bd_esquema_igual.
+pytestmark = [pytest.mark.seguridad_real, pytest.mark.solo_sqlite]
 
 NUEVAS = ("usuarios", "sesiones", "membresias", "obra_servicios", "intentos_entrada", "pedidos", "pedido_fuentes")
 

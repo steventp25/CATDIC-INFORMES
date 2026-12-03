@@ -345,6 +345,7 @@ def test_el_tablero_trae_el_resumen_del_plano_vigente(entorno):
     assert v["revision"] == 1 and v["etiqueta_revision"] == "Rev. S" and len(v["vectorial_sha256"]) == 12
 
 
+@pytest.mark.solo_sqlite  # Suite S1: migración de una base SQLite vieja
 def test_migracion_agrega_las_columnas_nuevas_con_respaldo_y_es_idempotente(tmp_path, monkeypatch):
     import sqlite3
     ruta = tmp_path / "vieja.db"

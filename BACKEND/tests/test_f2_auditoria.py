@@ -1,5 +1,6 @@
 # Fundación F2 · auditoría con identidad real (contrato §4 y §6): cada cambio hecho por una persona autenticada
 # deja su usuario_id en la misma transacción; si la fila de auditoría no se puede escribir, el cambio no ocurre.
+import bd
 import sqlite3
 
 import pytest
@@ -44,10 +45,16 @@ def test_patch_de_obra_con_version_vieja_da_409(persona):
 
 
 def test_si_la_auditoria_falla_el_cambio_no_ocurre(persona):
-    conn = sqlite3.connect(database.config.obtener_db_path())
-    conn.execute("""CREATE TRIGGER prueba_auditoria_rota BEFORE INSERT ON auditoria
-                    WHEN NEW.modulo IN ('PROYECTOS', 'PEDIDOS')
-                    BEGIN SELECT RAISE(ABORT, 'auditoria no disponible'); END""")
+    conn = bd.conectar(database.config.obtener_db_path(), 15.0)
+    if bd.es_postgres():
+        conn.executescript("""CREATE FUNCTION prueba_auditoria_rota() RETURNS trigger LANGUAGE plpgsql AS $$
+                              BEGIN RAISE EXCEPTION 'auditoria no disponible'; END $$;
+                              CREATE TRIGGER prueba_auditoria_rota BEFORE INSERT ON auditoria FOR EACH ROW
+                              WHEN (NEW.modulo IN ('PROYECTOS', 'PEDIDOS')) EXECUTE FUNCTION prueba_auditoria_rota();""")
+    else:
+        conn.execute("""CREATE TRIGGER prueba_auditoria_rota BEFORE INSERT ON auditoria
+                        WHEN NEW.modulo IN ('PROYECTOS', 'PEDIDOS')
+                        BEGIN SELECT RAISE(ABORT, 'auditoria no disponible'); END""")
     conn.commit()
     conn.close()
     antes = filas("SELECT * FROM proyectos WHERE id = ?", (OBRA,))

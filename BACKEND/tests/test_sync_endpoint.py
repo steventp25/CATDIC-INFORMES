@@ -8,6 +8,7 @@
 #   - "# REAL: ..."      -> nombre copiado literalmente de Dropbox (listado en solo lectura
 #                           el 21/10/2026). Solo se usan los nombres; el contenido es falso.
 #   - "# SINTÉTICO: ..." -> dato inventado solo para probar la regla; no es dato de proyecto.
+import bd
 import json
 import os
 import shutil
@@ -143,7 +144,7 @@ def entorno(tmp_path, monkeypatch):
 
 
 def _bd():
-    conn = sqlite3.connect(config.obtener_db_path())
+    conn = bd.conectar(config.obtener_db_path(), 15.0)
     conn.row_factory = sqlite3.Row
     return conn
 

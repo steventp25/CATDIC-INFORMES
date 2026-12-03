@@ -1,5 +1,6 @@
 # BACKEND/tests/test_cabecera_proyecto.py
 # Etapa 7 · T15 — Cabecera del proyecto editable (GET/PUT). Datos SINTÉTICOS, BD temporal.
+import bd
 import json
 import sqlite3
 
@@ -16,7 +17,7 @@ URL = f"/api/proyectos/{PID}/cabecera"
 
 
 def _bd():
-    conn = sqlite3.connect(config.obtener_db_path())
+    conn = bd.conectar(config.obtener_db_path(), 15.0)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -114,6 +115,7 @@ def test_proyecto_inexistente_404(cliente):
     assert cliente.put("/api/proyectos/nada/cabecera", json={"sector": "x"}).status_code == 404
 
 
+@pytest.mark.solo_sqlite  # Suite S1: migración de una base SQLite vieja
 def test_inicializar_bd_migra_codia_residente_al_arrancar(tmp_path, monkeypatch):
     """Una BD vieja sin `codia_residente` la recibe al arrancar (inicializar_bd), con respaldo y auditoría."""
     (tmp_path / "bd").mkdir()
