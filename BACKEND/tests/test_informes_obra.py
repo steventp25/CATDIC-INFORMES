@@ -2,6 +2,7 @@
 # Etapa 5 · B3g — Informes de una obra (solo lectura): lista y apertura del PDF.
 # BD y carpeta de PDF temporales; los eventos `pdf_generado` se insertan directo (no se lanza el procesador).
 # Todo es SINTÉTICO: obras, visitas y PDF inventados solo para probar las reglas.
+import bd
 import json
 import sqlite3
 
@@ -19,7 +20,7 @@ PDF = b"%PDF-1.4\n% sintetico\n"
 
 
 def _bd():
-    conn = sqlite3.connect(config.obtener_db_path())
+    conn = bd.conectar(config.obtener_db_path(), 15.0)
     conn.row_factory = sqlite3.Row
     return conn
 

@@ -1,6 +1,7 @@
 # BACKEND/tests/test_cabecera_propuesta.py
 # Etapa 7 · T7 — Cabecera propuesta desde STP entregados. PDF y datos SINTÉTICOS (nada de informes reales;
 # nombres, licencias y direcciones inventados solo para probar las reglas).
+import bd
 import json
 import sqlite3
 from pathlib import Path
@@ -62,7 +63,7 @@ def _pdf(ruta, **cambios):
 
 
 def _bd():
-    conn = sqlite3.connect(config.obtener_db_path())
+    conn = bd.conectar(config.obtener_db_path(), 15.0)
     conn.row_factory = sqlite3.Row
     return conn
 

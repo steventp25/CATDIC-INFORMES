@@ -2,6 +2,7 @@
 # Etapa 3 · T6 — Módulos visuales comunes M1–M4 y salida segura (CLAUDE.md §4.7, §5.2; errores
 # #1, #2, #3, #4 y #15). Todo el material es # SINTÉTICO (imágenes y PDF creados en la prueba):
 # no se usa ningún plano ni foto reales y no se escribe nada fuera de tmp_path.
+import bd
 import io
 import json
 import sqlite3
@@ -50,7 +51,7 @@ def entorno(tmp_path, monkeypatch):
 
 
 def _acciones_auditoria():
-    conn = sqlite3.connect(config.obtener_db_path())
+    conn = bd.conectar(config.obtener_db_path(), 15.0)
     conn.row_factory = sqlite3.Row
     try:
         return [dict(f) for f in conn.execute(

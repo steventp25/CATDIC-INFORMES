@@ -1,6 +1,7 @@
 # BACKEND/tests/test_paquete_visita.py
 # Paquete de visita v1 y v2 de CATDIC Campo -> elementos_visita (PLANES/paquete-visita-v1.md y -v2.md).
 # Todo SINTÉTICO: paquetes, fotos y visita se generan en la prueba.
+import bd
 import base64
 import io
 import json
@@ -76,7 +77,7 @@ def entorno(tmp_path, monkeypatch):
 
 
 def _bd():
-    conn = sqlite3.connect(config.obtener_db_path())
+    conn = bd.conectar(config.obtener_db_path(), 15.0)
     conn.row_factory = sqlite3.Row
     return conn
 

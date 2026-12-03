@@ -5,6 +5,8 @@
 # Variables de entorno (se leen en tiempo de llamada, no al importar):
 #   CATDIC_DROPBOX_RAIZ -> raíz local de Dropbox
 #   CATDIC_DB_PATH      -> archivo SQLite de la aplicación
+#   CATDIC_DB_URL       -> Suite S1: postgresql://... para usar PostgreSQL; vacía = SQLite en CATDIC_DB_PATH (bd/)
+#   CATDIC_PG_DUMP      -> Suite S1: ruta de pg_dump para el respaldo previo con PostgreSQL (si no está en el PATH)
 import os
 from pathlib import Path
 

@@ -15,3 +15,6 @@ pypdf==6.21.2
 
 # Etapa 2 · T4n/T7n: subida de planos (multipart) con FastAPI, en ejecución (no solo en pruebas)
 python-multipart>=0.0.32
+
+# Suite S1: conector de PostgreSQL (solo se usa si CATDIC_DB_URL apunta a PostgreSQL; con SQLite no se importa)
+psycopg[binary]==3.3.9
