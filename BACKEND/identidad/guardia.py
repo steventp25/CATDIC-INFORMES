@@ -167,6 +167,13 @@ POLITICAS = {
     # Visitas (visitas_obra.py)
     ("POST", "/api/proyectos/{proyecto_id}/visitas"): Politica(PREPARAR, _P),
     ("POST", "/api/proyectos/{proyecto_id}/dropbox"): Politica(PREPARAR, _P),
+    # S6 Suite v2 (suite_panel/rutas.py): estado de progreso/cierre/esclerometría, Campo v3 UI, semanal y GPR
+    ("GET", "/api/suite/proyectos/{proyecto_id}/estado"): Politica(CONSULTAR, _P),
+    ("PUT", "/api/suite/proyectos/{proyecto_id}/estado"): Politica(PREPARAR, _P),
+    ("POST", "/api/suite/proyectos/{proyecto_id}/paquete-campo"): Politica(PREPARAR, _P),
+    ("GET", "/api/suite/semanal"): Politica(filtra=True),
+    ("GET", "/api/suite/gpr/catalogo"): Politica(filtra=True),
+    ("GET", "/api/suite/gpr/scan"): Politica(filtra=True),
 }
 
 

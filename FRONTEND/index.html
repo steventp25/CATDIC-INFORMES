@@ -3,50 +3,19 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CATDIC · Control de obras</title>
-<link rel="stylesheet" href="css/tokens.css">
-<link rel="stylesheet" href="css/base.css">
-<!-- Tema: se aplica antes de pintar para que no parpadee -->
-<script src="js/tema.js"></script>
+<title>CATDIC Suite · Supervisión, Levantamiento y GPR</title>
+<link rel="stylesheet" href="css/suite-v2.css">
+<script>
+  if (localStorage.getItem('catdic_tema') === 'dark') document.documentElement.classList.add('dark');
+</script>
 <script src="vendor/vue/vue.global.prod.min.js"></script>
-<script defer src="js/iconos.js"></script>
 <script defer src="js/api.js"></script>
-<script defer src="js/rutas.js"></script>
-<script defer src="js/componentes.js"></script>
-<script defer src="js/datos.js"></script>
-<script defer src="js/formulario-planos.js"></script>
-<script defer src="js/cola.js"></script>
-<script defer src="js/cola-acciones.js"></script>
-<script defer src="js/avance-trabajo.js"></script>
-<script defer src="js/formulario-visita.js"></script>
-<script defer src="js/visor-revision.js"></script>
-<script defer src="js/mesa-dudas.js"></script>
-<script defer src="js/dudas-bandeja.js"></script>
-<script defer src="js/editor-plano.js"></script>
-<script defer src="js/confirmar-plano.js"></script>
-<script defer src="js/datos-obra.js"></script>
-<script defer src="js/indicadores.js"></script>
-<script defer src="js/ordenes.js"></script>
-<script defer src="js/pestana-visitas.js"></script>
-<script defer src="js/pestana-planos.js"></script>
-<script defer src="js/pestana-resumen.js"></script>
-<script defer src="js/pestana-avance-cierre.js"></script>
-<script defer src="js/formulario-informe.js"></script>
-<script defer src="js/pestana-informes.js"></script>
-<script defer src="js/elegir-obra.js"></script>
-<script defer src="js/pantallas/inicio.js"></script>
-<script defer src="js/pantallas/obras.js"></script>
-<script defer src="js/pantallas/obra.js"></script>
-<script defer src="js/pantallas/bandeja.js"></script>
-<script defer src="js/pantallas/trabajo.js"></script>
-<script defer src="js/pantallas/ordenes.js"></script>
-<script defer src="js/pantallas/informes.js"></script>
-<script defer src="js/pantallas/crear-informe.js"></script>
-<script defer src="js/pantallas/configuracion.js"></script>
-<script defer src="js/app.js"></script>
+<script defer src="js/v2/esclerometria.js"></script>
+<script defer src="js/v2/visor-gpr.js"></script>
+<script defer src="js/v2/app-v2.js"></script>
 </head>
 <body>
-<div id="app"><p>Cargando CATDIC…</p></div>
-<noscript><p>CATDIC necesita JavaScript para funcionar.</p></noscript>
+<div id="app"><p style="padding:24px;font-family:system-ui,sans-serif;color:#5c635e">Cargando CATDIC Suite…</p></div>
+<noscript><p style="padding:24px">CATDIC Suite necesita JavaScript para funcionar.</p></noscript>
 </body>
 </html>
