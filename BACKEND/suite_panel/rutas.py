@@ -1,0 +1,459 @@
+# BACKEND/suite_panel/rutas.py
+# S6 — API de apoyo para CATDIC Suite v2 (estado por obra, paquete Campo v3 desde UI,
+# reporte semanal real y catálogo opcional del Visor GPR Proceq).
+# Compatible con SQLite y PostgreSQL 17 (S1). Respeta Regla de Oro #1 (nunca inventa datos)
+# y Fundación F2 (todas las rutas registradas en identidad/guardia.py).
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from pydantic import BaseModel, Field
+
+import config
+from database import get_connection, usuario_auditoria
+from identidad.guardia import obras_del_usuario
+from sync import paquete_visita
+
+router = APIRouter(prefix="/api/suite", tags=["suite-v2"])
+
+ENV_GPR_RAIZ = "CATDIC_GPR_RAIZ"
+MAX_BYTES_PAQUETE = 60 * 1024 * 1024  # 60 MB (contrato v3 §5)
+_GPR_NAME_RE = re.compile(
+    r"^(?P<name>.*)_(?P<created>\d{8}T\d{6})_(?P<line>[^_]*)_(?P<sid>[0-9A-Fa-f]{8})$"
+)
+
+_DDL_ESTADO = """
+CREATE TABLE IF NOT EXISTS suite_obra_estado (
+    proyecto_id TEXT PRIMARY KEY,
+    estado_json TEXT NOT NULL,
+    actualizado TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+)
+"""
+
+
+def _asegurar_tabla(conn) -> None:
+    conn.execute(_DDL_ESTADO)
+
+
+def _inferir_tipo_obra(proyecto: Dict[str, Any]) -> str:
+    txt = " ".join(
+        str(proyecto.get(k) or "")
+        for k in ("tipo_servicio", "servicio", "nombre")
+    ).lower()
+    if any(tok in txt for tok in ("levantamiento", "hv-", "evaluacion", "evaluación", "gpr")):
+        return "levantamiento"
+    return "supervision"
+
+
+def _estado_defecto(proyecto: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "tipo_obra": _inferir_tipo_obra(proyecto),
+        "metrica_tipo": "torre",
+        "pisos": [],
+        "edificios": [],
+        "alcance_lev": {
+            "visual": "Pendiente",
+            "dimensional": "Pendiente",
+            "estructural": "Pendiente",
+            "esclerometria": "Pendiente",
+        },
+        "insumos_lev": [
+            {"clave": "planos", "nombre": "Planos existentes / vigentes", "ok": False},
+            {"clave": "fotos", "nombre": "Fotos de campo (CATDIC Campo v3)", "ok": False},
+            {"clave": "dimensional", "nombre": "Levantamiento visual y dimensional", "ok": False},
+            {"clave": "escaner", "nombre": "Escáner GPR Proceq", "ok": False},
+            {"clave": "esclerometria", "nombre": "Esclerometría (datos del equipo)", "ok": False},
+            {"clave": "probetas", "nombre": "Probetas / núcleos del cliente", "ok": False},
+        ],
+        "esclerometria": {
+            "criterio": "sin-descarte",
+            "unidad": "kg/cm²",
+            "desviacion": "muestral",
+            "puntos": [],
+        },
+        "cierre": {
+            "estado": "Abierto",
+            "checklist": [
+                {"id": "fmt-ck-inspecciones", "texto": "Todas las inspecciones realizadas y último nivel inspeccionado", "estado": "Pendiente"},
+                {"id": "fmt-ck-aprobados", "texto": "Todos los elementos estructurales aprobados según planos sellados", "estado": "Pendiente"},
+                {"id": "fmt-ck-licencia", "texto": "Proyecto terminado según licencia y planos sellados", "estado": "Pendiente"},
+                {"id": "fmt-ck-homologacion", "texto": "Modificaciones listadas y planos homologados o pendientes", "estado": "Pendiente"},
+                {"id": "fmt-ck-probetas", "texto": "Evidencias de probetas de últimos elementos entregadas", "estado": "Pendiente"},
+                {"id": "fmt-ck-formularios", "texto": "Todos los formularios MIVED firmados por residente", "estado": "Pendiente"},
+                {"id": "fmt-ck-ficha", "texto": "Ficha coincide con licencia y licencia anexa", "estado": "Pendiente"},
+                {"id": "fmt-ck-ubicacion", "texto": "Ubicación con plano aprobado y coordenadas GPS", "estado": "Pendiente"},
+                {"id": "fmt-ck-fotos", "texto": "Cada elemento aplicable con foto en obra frente a plano", "estado": "Pendiente"},
+                {"id": "fmt-ck-firmas", "texto": "Supervisor y residente con CODIA (firmas en blanco, nunca fabricadas)", "estado": "Pendiente"},
+            ],
+            "secciones": [
+                {"id": "fmt-portada", "titulo": "Portada e Índice", "estado": "Pendiente"},
+                {"id": "fmt-ficha", "titulo": "Ficha de datos generales y Licencia", "estado": "Pendiente"},
+                {"id": "fmt-ubicacion", "titulo": "Ubicación del proyecto (plano + GPS)", "estado": "Pendiente"},
+                {"id": "fmt-conjunto", "titulo": "Planta de conjunto, séptico y cisterna", "estado": "Pendiente"},
+                {"id": "fmt-elevaciones", "titulo": "Levantamiento fotográfico de elevaciones y núcleo", "estado": "Pendiente"},
+                {"id": "fmt-observaciones", "titulo": "Observaciones, Conclusiones y Firmas", "estado": "Pendiente"},
+            ],
+            "notas": "",
+        },
+        "correcciones": [],
+        "gpr_carpeta": "",
+        "gpr_confirmados": [],
+    }
+
+
+class EstadoObraPayload(BaseModel):
+    tipo_obra: Optional[str] = None
+    metrica_tipo: Optional[str] = None
+    pisos: Optional[List[Dict[str, Any]]] = None
+    edificios: Optional[List[Dict[str, Any]]] = None
+    alcance_lev: Optional[Dict[str, Any]] = None
+    insumos_lev: Optional[List[Dict[str, Any]]] = None
+    esclerometria: Optional[Dict[str, Any]] = None
+    cierre: Optional[Dict[str, Any]] = None
+    correcciones: Optional[List[Dict[str, Any]]] = None
+    gpr_carpeta: Optional[str] = None
+    gpr_confirmados: Optional[List[Dict[str, Any]]] = None
+
+
+def _cargar_proyecto(conn, proyecto_id: str) -> Dict[str, Any]:
+    fila = conn.execute("SELECT * FROM proyectos WHERE id = ?", (proyecto_id,)).fetchone()
+    if fila is None:
+        raise HTTPException(status_code=404, detail="Proyecto no encontrado.")
+    return dict(fila)
+
+
+@router.get("/proyectos/{proyecto_id}/estado")
+def obtener_estado_obra(proyecto_id: str):
+    conn = get_connection()
+    try:
+        _asegurar_tabla(conn)
+        conn.commit()
+        proyecto = _cargar_proyecto(conn, proyecto_id)
+        base = _estado_defecto(proyecto)
+        fila = conn.execute(
+            "SELECT estado_json, actualizado FROM suite_obra_estado WHERE proyecto_id = ?",
+            (proyecto_id,),
+        ).fetchone()
+        if fila and fila["estado_json"]:
+            try:
+                guardado = json.loads(fila["estado_json"])
+                if isinstance(guardado, dict):
+                    base.update(guardado)
+            except ValueError:
+                pass
+        return {
+            "proyecto_id": proyecto_id,
+            "estado": base,
+            "actualizado": str(fila["actualizado"]) if fila and fila["actualizado"] else None,
+        }
+    finally:
+        conn.close()
+
+
+@router.put("/proyectos/{proyecto_id}/estado")
+def guardar_estado_obra(proyecto_id: str, payload: EstadoObraPayload):
+    cambios = payload.model_dump(exclude_unset=True)
+    if "tipo_obra" in cambios and cambios["tipo_obra"] not in ("supervision", "levantamiento"):
+        raise HTTPException(status_code=422, detail="tipo_obra debe ser 'supervision' o 'levantamiento'.")
+    if "metrica_tipo" in cambios and cambios["metrica_tipo"] not in ("torre", "edificios"):
+        raise HTTPException(status_code=422, detail="metrica_tipo debe ser 'torre' o 'edificios'.")
+
+    conn = get_connection()
+    try:
+        _asegurar_tabla(conn)
+        proyecto = _cargar_proyecto(conn, proyecto_id)
+        estado = _estado_defecto(proyecto)
+        prev = conn.execute(
+            "SELECT estado_json FROM suite_obra_estado WHERE proyecto_id = ?",
+            (proyecto_id,),
+        ).fetchone()
+        if prev and prev["estado_json"]:
+            try:
+                estado.update(json.loads(prev["estado_json"]))
+            except ValueError:
+                pass
+        estado.update(cambios)
+        texto = json.dumps(estado, ensure_ascii=False)
+        if prev is None:
+            conn.execute(
+                "INSERT INTO suite_obra_estado (proyecto_id, estado_json, actualizado) VALUES (?, ?, CURRENT_TIMESTAMP)",
+                (proyecto_id, texto),
+            )
+        else:
+            conn.execute(
+                "UPDATE suite_obra_estado SET estado_json = ?, actualizado = CURRENT_TIMESTAMP WHERE proyecto_id = ?",
+                (texto, proyecto_id),
+            )
+        conn.execute(
+            """INSERT INTO auditoria (fecha_hora, usuario, modulo, accion, entidad_id, detalle_json)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                datetime.now().isoformat(),
+                usuario_auditoria(),
+                "SUITE_PANEL",
+                "ACTUALIZAR_ESTADO_OBRA",
+                proyecto_id,
+                json.dumps({"claves": sorted(cambios.keys())}, ensure_ascii=False),
+            ),
+        )
+        conn.commit()
+        return {"status": "ok", "proyecto_id": proyecto_id, "estado": estado}
+    finally:
+        conn.close()
+
+
+def _ruta_sin_sobrescribir(carpeta: Path, nombre: str) -> Path:
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", nombre or "paquete.catdic-visita.json").strip("._") or "paquete.json"
+    destino = carpeta / base
+    if not destino.exists():
+        return destino
+    stem = destino.stem
+    suf = destino.suffix or ".json"
+    n = 2
+    while True:
+        cand = carpeta / f"{stem}_v{n}{suf}"
+        if not cand.exists():
+            return cand
+        n += 1
+
+
+@router.post("/proyectos/{proyecto_id}/paquete-campo", status_code=201)
+async def subir_paquete_campo(proyecto_id: str, archivo: UploadFile = File(...)):
+    """Recibe un archivo .catdic-visita.json (v1, v2 o v3) desde la interfaz de Visitas
+    y lo ingesta mediante el empalme S5 (`paquete_visita.ingestar_paquete_v3_supervision`)."""
+    contenido = await archivo.read()
+    if not contenido:
+        raise HTTPException(status_code=400, detail="El archivo del paquete está vacío.")
+    if len(contenido) > MAX_BYTES_PAQUETE:
+        raise HTTPException(status_code=413, detail="El paquete supera el límite de 60 MB.")
+    try:
+        datos = json.loads(contenido.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise HTTPException(status_code=400, detail="El archivo no es un JSON válido de CATDIC Campo.")
+    if not isinstance(datos, dict) or datos.get("version") not in (1, 2, 3):
+        raise HTTPException(status_code=422, detail="El paquete debe tener version 1, 2 o 3 de CATDIC Campo.")
+
+    conn = get_connection()
+    try:
+        _cargar_proyecto(conn, proyecto_id)
+    finally:
+        conn.close()
+
+    carpeta = Path(config.obtener_datos_raiz()) / proyecto_id / "campo_paquetes"
+    carpeta.mkdir(parents=True, exist_ok=True)
+    destino = _ruta_sin_sobrescribir(carpeta, archivo.filename or "paquete.catdic-visita.json")
+    destino.write_bytes(contenido)
+    sha256 = hashlib.sha256(contenido).hexdigest()
+
+    try:
+        resultado = paquete_visita.ingestar_paquete_v3_supervision(
+            proyecto_id=proyecto_id,
+            ruta_paquete=destino,
+            usuario=usuario_auditoria(),
+            respaldar=True,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"No se pudo ingestar el paquete: {exc}")
+
+    return {
+        "status": "ok",
+        "sha256": sha256,
+        "archivo": destino.name,
+        "resultado": resultado,
+    }
+
+
+def _rango_semana(desde_str: Optional[str], hasta_str: Optional[str]) -> tuple[str, str]:
+    hoy = date.today()
+    lunes = hoy - timedelta(days=hoy.weekday())
+    domingo = lunes + timedelta(days=6)
+    return (desde_str or lunes.isoformat())[:10], (hasta_str or domingo.isoformat())[:10]
+
+
+@router.get("/semanal")
+def reporte_semanal(
+    desde: Optional[str] = Query(None),
+    hasta: Optional[str] = Query(None),
+):
+    """Reporte semanal basado únicamente en fechas reales registradas en BD (F2 filtrado)."""
+    d_ini, d_fin = _rango_semana(desde, hasta)
+    visibles = obras_del_usuario()
+    conn = get_connection()
+    try:
+        proyectos = [
+            dict(r) for r in conn.execute("SELECT * FROM proyectos ORDER BY nombre ASC").fetchall()
+            if r["id"] in visibles
+        ]
+        visitas = [
+            dict(r) for r in conn.execute("SELECT * FROM visitas ORDER BY fecha_visita DESC").fetchall()
+            if r["proyecto_id"] in visibles
+        ]
+        dudas = [
+            dict(r) for r in conn.execute("SELECT * FROM dudas_y_hallazgos WHERE resuelta = 0").fetchall()
+            if r["proyecto_id"] in visibles
+        ]
+    finally:
+        conn.close()
+
+    def en_rango(f) -> bool:
+        s = str(f or "")[:10]
+        return len(s) == 10 and d_ini <= s <= d_fin
+
+    visitas_sem = [v for v in visitas if en_rango(v.get("fecha_visita"))]
+    por_obra = []
+    for p in proyectos:
+        pid = p["id"]
+        v_obra = [v for v in visitas_sem if v["proyecto_id"] == pid]
+        d_obra = [d for d in dudas if d["proyecto_id"] == pid]
+        por_obra.append({
+            "id": pid,
+            "nombre": p["nombre"],
+            "tipo_servicio": p.get("tipo_servicio") or "",
+            "avance_obra": p.get("avance_obra") or 0,
+            "visitas_semana": v_obra,
+            "total_visitas_obra": sum(1 for v in visitas if v["proyecto_id"] == pid),
+            "dudas_abiertas": len(d_obra),
+        })
+
+    return {
+        "desde": d_ini,
+        "hasta": d_fin,
+        "resumen": {
+            "obras_visibles": len(proyectos),
+            "obras_con_movimiento": sum(1 for x in por_obra if x["visitas_semana"]),
+            "visitas_semana": len(visitas_sem),
+            "dudas_abiertas_total": len(dudas),
+        },
+        "obras": por_obra,
+    }
+
+
+@router.get("/gpr/catalogo")
+def catalogo_gpr():
+    """Lista los archivos CSV exportados del Proceq GP8000/GP8800 si CATDIC_GPR_RAIZ está configurada."""
+    raiz_str = (os.environ.get(ENV_GPR_RAIZ) or "").strip()
+    if not raiz_str:
+        return {
+            "disponible": False,
+            "raiz": None,
+            "proyectos": [],
+            "mensaje": "Define CATDIC_GPR_RAIZ (ej. carpeta 02_backups_legibles) para listar escaneos Proceq automáticamente, o abre cualquier CSV local directo en el navegador.",
+        }
+    raiz = Path(raiz_str)
+    if not raiz.exists() or not raiz.is_dir():
+        return {
+            "disponible": False,
+            "raiz": str(raiz),
+            "proyectos": [],
+            "mensaje": f"La carpeta CATDIC_GPR_RAIZ no existe o no es accesible: {raiz}",
+        }
+
+    proyectos: Dict[str, Dict[str, Any]] = {}
+    for csv_path in sorted(raiz.rglob("*.csv"))[:500]:
+        rel = csv_path.relative_to(raiz).as_posix()
+        parts = rel.split("/")
+        if parts[0] == "_Papelera":
+            continue
+        proy = parts[0] if len(parts) > 1 else "(sin proyecto)"
+        sid = csv_path.stem
+        m = _GPR_NAME_RE.match(sid)
+        created = ""
+        name = sid
+        line = ""
+        if m:
+            c = m.group("created")
+            created = f"{c[0:4]}-{c[4:6]}-{c[6:8]} {c[9:11]}:{c[11:13]}"
+            name = m.group("name")
+            line = m.group("line")
+        item = {
+            "id": sid,
+            "name": name,
+            "line": line,
+            "created": created,
+            "rel": rel,
+            "size_kb": round(csv_path.stat().st_size / 1024, 1),
+        }
+        proyectos.setdefault(proy, {"name": proy, "scans": []})["scans"].append(item)
+
+    lista = sorted(proyectos.values(), key=lambda x: x["name"].lower())
+    return {
+        "disponible": True,
+        "raiz": str(raiz),
+        "proyectos": lista,
+        "total_scans": sum(len(p["scans"]) for p in lista),
+    }
+
+
+def _parse_proceq_csv_bytes(raw: bytes, max_cols: int = 240, max_rows: int = 160) -> Dict[str, Any]:
+    """Parser liviano sin dependencias extra para CSV exportados de Proceq GP8000/GP8800."""
+    m = re.search(rb"t(\\)?_ns,z(\\)?_m", raw)
+    if not m:
+        raise ValueError("No se encontró la cabecera t_ns,z_m del archivo Proceq.")
+    text = raw[m.start():].decode("utf-8", "ignore").replace("\\_", "_")
+    lines = text.splitlines()
+    header = [h.strip() for h in lines[0].split(",")]
+    ncol = len(header)
+    if ncol < 3:
+        raise ValueError("El CSV Proceq no contiene trazas B-scan suficientes.")
+
+    x_vals: List[float] = []
+    for i, h in enumerate(header[2:]):
+        xm = re.search(r"[-+]?\d+(?:\.\d+)?", h)
+        x_vals.append(float(xm.group(0)) if xm else i * 0.01)
+
+    t_vals: List[float] = []
+    rows: List[List[float]] = []
+    for ln in lines[1:]:
+        ln = ln.strip()
+        if not ln:
+            continue
+        parts = ln.split(",")
+        if len(parts) != ncol:
+            continue
+        try:
+            vals = [float(p) for p in parts]
+        except ValueError:
+            continue
+        t_vals.append(vals[0])
+        rows.append(vals[2:])
+
+    if not rows:
+        raise ValueError("El CSV Proceq no tiene filas numéricas válidas.")
+
+    r_step = max(1, len(rows) // max_rows)
+    c_step = max(1, len(x_vals) // max_cols)
+    t_sub = t_vals[::r_step]
+    x_sub = x_vals[::c_step]
+    mat = [[round(row[j], 4) for j in range(0, len(row), c_step)] for row in rows[::r_step]]
+    return {
+        "t_ns": [round(v, 4) for v in t_sub],
+        "x_m": [round(v, 4) for v in x_sub],
+        "matriz": mat,
+        "filas_original": len(rows),
+        "trazas_original": len(x_vals),
+    }
+
+
+@router.get("/gpr/scan")
+def leer_scan_gpr(rel: str = Query(..., min_length=1)):
+    """Lee y devuelve la matriz B-scan reducida de un CSV Proceq dentro de CATDIC_GPR_RAIZ."""
+    raiz_str = (os.environ.get(ENV_GPR_RAIZ) or "").strip()
+    if not raiz_str:
+        raise HTTPException(status_code=404, detail="CATDIC_GPR_RAIZ no está configurada.")
+    raiz = Path(raiz_str).resolve()
+    objetivo = (raiz / rel).resolve()
+    if not str(objetivo).startswith(str(raiz)) or not objetivo.is_file() or objetivo.suffix.lower() != ".csv":
+        raise HTTPException(status_code=404, detail="Escaneo GPR no encontrado.")
+    try:
+        datos = _parse_proceq_csv_bytes(objetivo.read_bytes())
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {"id": objetivo.stem, "rel": rel, **datos}
+
