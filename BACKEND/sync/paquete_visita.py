@@ -15,6 +15,7 @@ import binascii
 import getpass
 import io
 import json
+import math
 import re
 import unicodedata
 from datetime import datetime
@@ -32,8 +33,20 @@ from sync.parser_visitas import CAMPO_CLASE, CAMPO_FECHA, CLASE_COMPLETIVO, CLAS
 
 EXTENSION = ".catdic-visita.json"
 FORMATO = "catdic-paquete-visita"
-VERSIONES = {1, 2}
+VERSIONES = {1, 2, 3}
 VERSION_OBRA = 2  # desde esta versión el paquete trae `obra` por elemento
+VERSION_V3 = 3
+MODOS_V3 = {"supervision", "levantamiento", "visual_dimensional"}
+MODOS_BANDEJA_SIN_PROCESAR = {"levantamiento", "visual_dimensional"}
+CLAVES_FIRMA_PROHIBIDAS = {
+    "firma",
+    "firmas",
+    "firma_supervisor",
+    "firma_residente",
+    "ephemeralSigSupervisor",
+    "ephemeralSigResidente",
+}
+_RE_ID_SEGURO = re.compile(r"[^A-Za-z0-9._-]+")
 MAX_MEDIDA_M = 30.0
 CAMPO_PAQUETE = "paquete_visita"
 MODULO_AUDITORIA = "PAQUETE_VISITA"
@@ -77,7 +90,7 @@ def _texto(valor) -> str:
 
 
 def leer_paquete(ruta: Path) -> Dict:
-    """Abre y valida la estructura. Un paquete que no es v1 ni v2 o viene incompleto lanza ValueError (no carga nada)."""
+    """Abre y valida la estructura. Un paquete que no es v1/v2/v3 o viene incompleto lanza ValueError (no carga nada)."""
     try:
         datos = json.loads(Path(ruta).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -87,7 +100,22 @@ def leer_paquete(ruta: Path) -> Dict:
     version = datos.get("version")
     if isinstance(version, bool) or version not in VERSIONES:
         raise ValueError(f"El paquete '{Path(ruta).name}' es de la versión {version!r}; "
-                         f"este programa solo carga las versiones {' y '.join(str(v) for v in sorted(VERSIONES))}.")
+                         f"este programa solo carga las versiones {', '.join(str(v) for v in sorted(VERSIONES))}.")
+    if version == VERSION_V3:
+        visita = datos.get("visita")
+        if not isinstance(visita, dict):
+            raise ValueError(f"El paquete v3 '{Path(ruta).name}' no trae el bloque 'visita'.")
+        if any(k in datos for k in CLAVES_FIRMA_PROHIBIDAS) or any(k in visita for k in CLAVES_FIRMA_PROHIBIDAS):
+            raise ValueError(f"El paquete v3 '{Path(ruta).name}' incluye claves de firma prohibidas (son efímeras).")
+        id_cliente = _texto(visita.get("id_cliente"))
+        if not id_cliente:
+            raise ValueError(f"El paquete v3 '{Path(ruta).name}' no trae 'visita.id_cliente'.")
+        modo = _texto(visita.get("modo")).lower()
+        if modo not in MODOS_V3:
+            raise ValueError(f"El paquete v3 '{Path(ruta).name}' tiene un modo inválido ({modo!r}).")
+        psid = datos.get("proyecto_suite_id")
+        if psid is not None and not isinstance(psid, str):
+            raise ValueError(f"El paquete v3 '{Path(ruta).name}' trae 'proyecto_suite_id' que no es texto ni null.")
     elementos = datos.get("elementos")
     if not isinstance(elementos, list) or not elementos:
         raise ValueError(f"El paquete '{Path(ruta).name}' no trae elementos.")
@@ -220,7 +248,12 @@ ESTADOS_CAMPO = {"pendiente": "Pendiente", "observacion": "Observación", "confo
 
 
 def _medida_en_metros(valor) -> Optional[float]:
-    """Número positivo en metros (punto o coma decimal, también '.32'); cualquier otra cosa -> None (no se adivina)."""
+    """Número positivo en metros (texto con punto/coma, '.32', o número JSON int/float); otra cosa -> None (no se adivina)."""
+    if isinstance(valor, bool):
+        return None
+    if isinstance(valor, (int, float)):
+        numero = float(valor)
+        return numero if math.isfinite(numero) and 0 < numero <= MAX_MEDIDA_M else None
     if not isinstance(valor, str) or not _RE_MEDIDA.fullmatch(valor.strip()):
         return None
     numero = float(valor.strip().replace(",", "."))
@@ -238,9 +271,9 @@ def _estado_de_campo(el: Dict) -> Tuple[str, bool]:
     return "Pendiente", False
 
 
-def obra_de_elemento(el: Dict, tipo_ok: str) -> Dict:
+def obra_de_elemento(el: Dict, tipo_ok: str, version: int = VERSION_OBRA) -> Dict:
     """
-    Valida la parte `obra` del elemento (v2) y arma medidas_acero_campo_json. Devuelve
+    Valida la parte `obra` del elemento (v2 y v3 supervision) y arma medidas_acero_campo_json. Devuelve
     {"json": dict, "problemas": [texto], "pendiente": bool, "estado_reconocido": bool}.
     """
     problemas: List[str] = []
@@ -248,7 +281,8 @@ def obra_de_elemento(el: Dict, tipo_ok: str) -> Dict:
     esperada = (stp_mived._tipo_de_fila(tipo_ok) or "") if tipo_ok != PENDIENTE else ""
     declarada = _texto(obra.get("fila_stp"))
     estado, reconocido = _estado_de_campo(el)
-    resultado = {"obra": {}, "conforme_por_omision": [], "estado_campo": estado, "origen": "paquete_v2"}
+    origen = "paquete_v3" if version >= VERSION_V3 else "paquete_v2"
+    resultado = {"obra": {}, "conforme_por_omision": [], "estado_campo": estado, "origen": origen}
     if declarada != esperada:
         # El juego de filas que vio el técnico no es el del tipo validado: la obra no se usa (ni como conforme)
         problemas.append(f"el juego de filas de OBRA del paquete ('{declarada or 'vacío'}') no corresponde al del tipo "
@@ -423,6 +457,37 @@ def cargar_paquete(visita_id: str, ruta_paquete: Path, usuario: Optional[str] = 
         if visita is None:
             raise LookupError(f"No existe la visita '{visita_id}'.")
         datos_visita = paquete.get("visita") if isinstance(paquete.get("visita"), dict) else {}
+        modo_v3 = _texto(datos_visita.get("modo")).lower() if paquete["version"] == VERSION_V3 else None
+
+        # Regla v3 (#6 del contrato): levantamiento y visual_dimensional NO entran a Mesa de Dudas ni STP-MIVED;
+        # quedan archivados completos en bandeja "sin_procesar" hasta que exista la Fábrica de Levantamiento (Etapa 4).
+        if modo_v3 in MODOS_BANDEJA_SIN_PROCESAR:
+            detalle_bandeja = {
+                "paquete": str(ruta_paquete),
+                "version": paquete["version"],
+                "modo": modo_v3,
+                "bandeja": "sin_procesar",
+                "generado_por": _texto(paquete.get("generado_por")),
+                "elementos": len(paquete["elementos"]),
+                "fotos": sum(len(el["fotos"]) for el in paquete["elementos"]),
+                "reconocidos": 0,
+                "filas_nuevas": 0,
+                "filas_actualizadas": 0,
+                "sin_cambios": 0,
+                "dudas_nuevas": 0,
+                "estado_anterior": visita["estado"],
+                "estado_nuevo": visita["estado"],
+                "motivo": "Etapa 4 pendiente: guardado completo en bandeja sin procesar.",
+            }
+            conn.execute("BEGIN")
+            try:
+                _auditar(conn, usuario, ACCION_CARGAR, visita_id, detalle_bandeja)
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+            return {**detalle_bandeja, "elementos_detalle": []}
+
         nivel_carpeta = lector_visita.nivel_de_carpeta(visita["nombre_carpeta"])
         elementos = [(el, identidad_de_elemento(el, nivel_carpeta, datos_visita.get("nivel"))) for el in paquete["elementos"]]
 
@@ -441,7 +506,8 @@ def cargar_paquete(visita_id: str, ruta_paquete: Path, usuario: Optional[str] = 
         respaldo = _respaldar_bd(conn, Path(config.obtener_db_path())) if respaldar else None
         nuevas = actualizadas = sin_cambios = dudas_nuevas = 0
         es_v2 = paquete["version"] >= VERSION_OBRA
-        obras = [obra_de_elemento(el, ident["tipo_elemento"]) if es_v2 else None for el, ident in elementos]
+        obras = [obra_de_elemento(el, ident["tipo_elemento"], version=paquete["version"]) if es_v2 else None
+                 for el, ident in elementos]
         dudas_obra = pendientes = 0
         conn.execute("BEGIN")
         try:
@@ -452,6 +518,7 @@ def cargar_paquete(visita_id: str, ruta_paquete: Path, usuario: Optional[str] = 
                     "foto": f["numero"], "etiqueta": etiqueta_del_elemento(el) if i == 0 else "",
                     "nota": nota if i == 0 else "", "hora": _texto(f.get("hora")),
                     "cache": f"{visita['proyecto_id']}/{visita['id']}/p{f['numero']:03d}.jpg",
+                    **({"tomada_en": _texto(f.get("tomada_en"))} if _texto(f.get("tomada_en")) else {}),
                     **({"mediciones": _texto(el.get("mediciones"))} if i == 0 and _texto(el.get("mediciones")) else {}),
                 } for i, f in enumerate(el["fotos"])])
                 valores = (etiqueta_del_elemento(el), ident["id_elemento"], ident["tipo_elemento"], ident["nivel"],
@@ -516,3 +583,137 @@ def cargar_paquete(visita_id: str, ruta_paquete: Path, usuario: Optional[str] = 
              "ejes": i["ejes"], "nivel": i["nivel"]} for el, i in elementos]}
     finally:
         conn.close()
+
+
+# ---------- Empalme S5: ingesta directa desde BACKEND/campo_v3/rutas.py ----------
+
+def ingestar_paquete_v3_supervision(
+    proyecto_id: str,
+    ruta_paquete: Path,
+    usuario: Optional[str] = None,
+    respaldar: bool = True,
+) -> Dict:
+    """
+    Puente entre un archivo `.catdic-visita.json` v3 guardado por `BACKEND/campo_v3/rutas.py` y la cadena
+    de visitas / Mesa de Dudas / STP-MIVED de CATDIC Informes:
+    - `levantamiento` y `visual_dimensional` quedan en bandeja `sin_procesar` (no crean fila en `visitas`).
+    - `supervision` crea (o reutiliza por `(proyecto_id, ruta_paquete)`) la fila en `visitas` sin sobrescribir
+      versiones previas y carga sus elementos vía `cargar_paquete()`.
+    """
+    usuario = usuario or getpass.getuser()
+    ruta_paquete = Path(ruta_paquete).resolve()
+    paquete = leer_paquete(ruta_paquete)
+    if paquete["version"] != VERSION_V3:
+        raise ValueError(f"Se esperaba un paquete v3, recibido v{paquete['version']}.")
+
+    datos_visita = paquete["visita"]
+    modo = _texto(datos_visita.get("modo")).lower()
+    id_cliente = _texto(datos_visita.get("id_cliente"))
+    total_fotos = sum(len(el["fotos"]) for el in paquete["elementos"])
+
+    if modo in MODOS_BANDEJA_SIN_PROCESAR:
+        conn = get_connection()
+        try:
+            _auditar(
+                conn,
+                usuario,
+                "ARCHIVAR_PAQUETE_V3_SIN_PROCESAR",
+                proyecto_id,
+                {
+                    "paquete": str(ruta_paquete),
+                    "id_cliente": id_cliente,
+                    "modo": modo,
+                    "elementos": len(paquete["elementos"]),
+                    "fotos": total_fotos,
+                    "estado_bandeja": "sin_procesar",
+                },
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return {
+            "estado_bandeja": "sin_procesar",
+            "modo": modo,
+            "visita_id": None,
+            "cargado": False,
+            "elementos": len(paquete["elementos"]),
+            "fotos": total_fotos,
+            "motivo": "Etapa 4 pendiente: guardado completo en bandeja sin procesar.",
+        }
+
+    # Modo supervision: crear o recuperar la fila en `visitas` ligada al archivo versionado (nunca sobrescribe v1/v2)
+    ruta_clave = str(ruta_paquete)
+    fecha = _fecha_valida(_texto(datos_visita.get("fecha"))) or PENDIENTE
+    clase_raw = _texto(datos_visita.get("clase")).capitalize()
+    clase = clase_raw if clase_raw in (CLASE_PARCIAL, CLASE_COMPLETIVO) else PENDIENTE
+    nombre = _texto(datos_visita.get("nombre")) or f"Visita Campo ({id_cliente})"
+
+    conn = get_connection()
+    conn.isolation_level = None
+    try:
+        proy = conn.execute("SELECT id FROM proyectos WHERE id = ?", (proyecto_id,)).fetchone()
+        if proy is None:
+            raise LookupError(f"No existe el proyecto '{proyecto_id}'.")
+
+        existente = conn.execute(
+            "SELECT id FROM visitas WHERE proyecto_id = ? AND ruta_carpeta = ?",
+            (proyecto_id, ruta_clave),
+        ).fetchone()
+        if existente is not None:
+            visita_id = existente["id"]
+        else:
+            conn.execute("BEGIN")
+            try:
+                fila_num = conn.execute(
+                    "SELECT COALESCE(MAX(numero), 0) AS max_n FROM visitas WHERE proyecto_id = ?",
+                    (proyecto_id,),
+                ).fetchone()
+                numero = int(fila_num["max_n"]) + 1
+                slug_cliente = _RE_ID_SEGURO.sub("_", id_cliente).strip("._-")[:24] or "v3"
+                visita_id = f"{proyecto_id}-v3-{numero}-{slug_cliente}"
+                suf = 2
+                while conn.execute("SELECT 1 FROM visitas WHERE id = ?", (visita_id,)).fetchone():
+                    visita_id = f"{proyecto_id}-v3-{numero}-{slug_cliente}-{suf}"
+                    suf += 1
+                origen = {
+                    "fuente": "campo_v3",
+                    "id_cliente": id_cliente,
+                    "modo": modo,
+                    "paquete": ruta_paquete.name,
+                }
+                conn.execute(
+                    """
+                    INSERT INTO visitas (
+                        id, proyecto_id, numero, nombre_carpeta, ruta_carpeta, fecha_visita,
+                        clase, estado, formatos_solicitados, salida_json, nota, version,
+                        actualizado, clase_detalle_json, archivos_json, campos_pendientes_json,
+                        origen_datos_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'Sin procesar', '["STP-MIVED"]', '{}', '', 1, ?, '[]', '[]', '[]', ?)
+                    """,
+                    (
+                        visita_id,
+                        proyecto_id,
+                        numero,
+                        nombre,
+                        ruta_clave,
+                        fecha,
+                        clase,
+                        _ahora(),
+                        _json(origen),
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+    finally:
+        conn.close()
+
+    carga = cargar_paquete(visita_id, ruta_paquete, usuario=usuario, respaldar=respaldar)
+    return {
+        "estado_bandeja": "ingestado",
+        "modo": modo,
+        "visita_id": visita_id,
+        "cargado": True,
+        "carga": carga,
+    }
