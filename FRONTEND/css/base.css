@@ -917,3 +917,85 @@ main { padding: var(--esp-5) clamp(16px, 3vw, 40px) 64px; min-width: 0; }
      Arrastrar, pellizcar, rueda y teclado siguen 1:1: el visor quita la clase en cuanto empiezan. */
   .vp-hoja.suave { transition: transform 180ms var(--ease-out); }
 }
+
+/* ======================================================================================================
+   Lectura asistida con IA (Columnas y Muros) + confirmación por lote anclado
+   ====================================================================================================== */
+.ia-caja { display: grid; gap: var(--esp-3); }
+.ia-caja .caja-cabeza { margin-bottom: 0; }
+.ia-intro { max-width: 78ch; }
+.ia-intro code, .ia-offline-nota code, .ia-modob code { font-family: var(--f-dato); font-size: 0.8125rem; }
+.ia-controles { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--esp-3); }
+.ia-modelo { flex: 0 1 15rem; min-width: 12rem; }
+.ia-acciones { display: flex; flex-wrap: wrap; gap: var(--esp-2); align-items: center; }
+.ia-cuenta-sel { margin-left: auto; font-weight: 600; }
+.ia-espera { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+.ia-msg { margin-bottom: 0; }
+.ia-detalles { margin: 6px 0 0; padding-left: 1.25rem; display: grid; gap: 2px; font-size: 0.8125rem; }
+
+.ia-subcab { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--esp-2); margin-bottom: var(--esp-2); }
+.ia-sub { margin: 0; font-size: 0.8125rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--tinta-2); }
+
+.ia-hojas { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 21rem), 1fr)); gap: var(--esp-2); max-height: 20rem; overflow: auto; padding-right: 2px; }
+.ia-hoja-li { display: flex; gap: 4px; align-items: stretch; min-width: 0; }
+.ia-hoja { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; gap: 6px 10px; align-items: center; padding: 8px 10px; border: 1px solid var(--borde-fuerte); border-radius: var(--radio); background: var(--superficie); cursor: pointer; }
+@media (hover: hover) and (pointer: fine) { .ia-hoja:hover { background: var(--superficie-2); } }
+.ia-hoja.es-sel { border-color: var(--sel-borde); background: var(--sel-fondo); }
+.ia-hoja input { width: 18px; height: 18px; margin: 0; accent-color: var(--acento); }
+.ia-hoja-info { display: grid; gap: 2px; min-width: 0; }
+.ia-hoja-cab { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 0.875rem; }
+.ia-hoja-cod { color: var(--tinta-2); font-size: 0.8125rem; }
+.ia-hoja-tit { font-size: 0.75rem; color: var(--tinta-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ia-hoja-est { justify-self: end; }
+.ia-hoja-est .est { font-size: 0.75rem; white-space: nowrap; }
+.ia-hoja-ver { flex: none; padding: 0 10px; min-height: 36px; font-size: 0.8125rem; }
+
+.ia-modob { border: 1px solid var(--borde-fuerte); background: var(--superficie-2); padding: var(--esp-2) var(--esp-3); }
+.ia-modob > summary { cursor: pointer; font-weight: 600; font-size: 0.875rem; display: flex; align-items: center; gap: 8px; min-height: 32px; list-style: none; }
+.ia-modob > summary::-webkit-details-marker { display: none; }
+.ia-modob-cuerpo { display: grid; gap: var(--esp-3); padding-top: var(--esp-3); margin-top: var(--esp-2); border-top: 1px solid var(--borde); }
+.ia-modob-campos { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: var(--esp-3); }
+
+.ia-revision { display: grid; gap: var(--esp-3); padding-top: var(--esp-4); border-top: 1.5px solid var(--tinta); min-width: 0; }
+.ia-rev-cab { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: var(--esp-3); }
+.ia-rev-ctl { display: flex; flex-wrap: wrap; align-items: center; gap: var(--esp-2); }
+.ia-filtro select { min-width: 12rem; }
+.ia-aviso-regla { display: flex; gap: 8px; align-items: flex-start; }
+.ia-aviso-regla .ico { margin-top: 0.15em; flex: none; }
+
+.ia-rev-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--esp-4); align-items: start; min-width: 0; }
+@container caja (min-width: 860px) {
+  .ia-rev-grid { grid-template-columns: minmax(0, 1.35fr) minmax(18rem, 0.95fr); }
+  .ia-previa { position: sticky; top: var(--esp-3); }
+}
+
+.ia-rev-lista { display: grid; gap: var(--esp-4); min-width: 0; }
+.ia-grupo { display: grid; gap: var(--esp-2); min-width: 0; }
+.ia-grupo-tit { margin: 0; font-size: 0.8125rem; font-weight: 700; color: var(--tinta-2); border-bottom: 1px solid var(--borde); padding-bottom: 4px; }
+.ia-el-lista { list-style: none; margin: 0; padding: 0; display: grid; gap: var(--esp-3); }
+.ia-el { display: grid; gap: var(--esp-2); padding: var(--esp-3); border: 1px solid var(--borde-fuerte); background: var(--superficie); min-width: 0; }
+.ia-el.es-activo { border: 2px solid var(--sel-borde); background: var(--sel-fondo); padding: calc(var(--esp-3) - 1px); }
+.ia-el-cab { display: flex; flex-wrap: wrap; align-items: center; gap: var(--esp-2); min-width: 0; }
+.ia-el-check { display: inline-flex; align-items: center; cursor: pointer; }
+.ia-el-check input { width: 18px; height: 18px; margin: 0; accent-color: var(--acento); }
+.ia-el-sel { flex: 1 1 12rem; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 2px 4px; background: none; border: 0; text-align: left; font: inherit; color: var(--tinta); cursor: pointer; }
+.ia-el-id { font-weight: 700; font-size: 0.9375rem; }
+.ia-el-meta { font-size: 0.8125rem; color: var(--tinta-2); overflow-wrap: anywhere; }
+.ia-id-pend { margin: 0; }
+.ia-campos-cont { margin-top: 2px; }
+.ia-campos-tabla { min-width: 24rem; }
+.ia-ev { font-size: 0.75rem; }
+.ia-motivo { display: block; margin-top: 3px; font-size: 0.75rem; color: var(--tinta-2); }
+
+.ia-previa { display: grid; gap: var(--esp-2); padding: var(--esp-3); border: 1px solid var(--borde-fuerte); background: var(--superficie-2); min-width: 0; }
+.ia-previa-cab { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--esp-2); }
+.ia-previa-marco { max-height: 70vh; overflow: auto; }
+
+@media (max-width: 899px) {
+  .ia-cuenta-sel { margin-left: 0; flex-basis: 100%; }
+  .ia-hoja { grid-template-columns: 22px minmax(0, 1fr); }
+  .ia-hoja-est { grid-column: 2; justify-self: start; }
+  .ia-hoja-ver { min-height: 44px; }
+  .ia-modob > summary { min-height: 44px; }
+  .ia-campos-tabla { min-width: 0; }
+}

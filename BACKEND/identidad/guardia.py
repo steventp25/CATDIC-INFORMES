@@ -155,6 +155,13 @@ POLITICAS = {
     ("GET", "/api/proyectos/{proyecto_id}/tablas-extraidas/{tabla_id}"): Politica(CONSULTAR, _P),
     ("POST", "/api/proyectos/{proyecto_id}/tablas-extraidas/{tabla_id}/confirmar"): Politica(REVISAR_AUTORIZAR, _P),
     ("POST", "/api/proyectos/{proyecto_id}/tablas-extraidas/{tabla_id}/certificar-notas"): Politica(REVISAR_AUTORIZAR, _P),
+    # Lectura asistida con IA (plano/asistido/rutas.py)
+    ("GET", "/api/asistido/estado"): Politica(),
+    ("GET", "/api/proyectos/{proyecto_id}/asistido/hojas"): Politica(CONSULTAR, _P),
+    ("POST", "/api/proyectos/{proyecto_id}/asistido/extraer-ia"): Politica(PREPARAR, _P),
+    ("POST", "/api/proyectos/{proyecto_id}/asistido/hojas/{pagina}/propuesta"): Politica(PREPARAR, _P),
+    ("GET", "/api/proyectos/{proyecto_id}/asistido/elementos"): Politica(CONSULTAR, _P),
+    ("POST", "/api/proyectos/{proyecto_id}/asistido/confirmar-lote"): Politica(REVISAR_AUTORIZAR, _P),
     # Etapa 7: cabecera del informe, equivalencias de nivel y zona de la planta. Lo que se guarda queda 'confirmado'
     ("GET", "/api/proyectos/{proyecto_id}/cabecera"): Politica(CONSULTAR, _P),
     ("PUT", "/api/proyectos/{proyecto_id}/cabecera"): Politica(REVISAR_AUTORIZAR, _P),

@@ -166,7 +166,9 @@ def _elemento(conn, proyecto_id: str, plano: Dict, textos: Dict, el: Dict, i: in
             "tabla": f"IA:p{pagina:02d}", "explicados": explicados,
             "bbox_id": (rev["id_elemento"]["fuente"] or {}).get("bbox") or [], "confirmados": set()}
     v = ex._validar(prop)
-    res, uid = ex._escribir_elemento(conn, proyecto_id, plano, prop, v, ahora, origen=ORIGEN_FUENTE)
+    lector_limpio = lector.strip() if isinstance(lector, str) else ""
+    origen = f"IA:{lector_limpio}" if lector_limpio else ORIGEN_FUENTE
+    res, uid = ex._escribir_elemento(conn, proyecto_id, plano, prop, v, ahora, origen=origen)
     h.cuenta[res] += 1
     if res == "choque":
         for c, r in campos.items():
