@@ -109,6 +109,12 @@
     },
 
     computed: {
+      nombreUsuario: function () {
+        var u = this.usuario && typeof this.usuario.usuario === 'object' ? this.usuario.usuario : this.usuario;
+        if (!u) return '';
+        if (typeof u === 'string') return u;
+        return u.nombre_visible || u.nombre || u.usuario || '';
+      },
       proyectos: function () {
         return (this.tablero.proyectos || []).slice().sort(function (a, b) {
           return String(a.nombre || '').localeCompare(String(b.nombre || ''), 'es');
@@ -805,7 +811,7 @@
           informe: (this.formCorr.informe || '').trim() || 'Informe de obra',
           que: this.formCorr.que.trim(),
           donde: (this.formCorr.donde || '').trim(),
-          pedidoPor: (this.formCorr.pedidoPor || '').trim() || (this.usuario ? this.usuario.nombre : 'Ingeniero'),
+          pedidoPor: (this.formCorr.pedidoPor || '').trim() || this.nombreUsuario || 'Ingeniero',
           fecha: new Date().toISOString().slice(0, 10),
           estado: 'Pendiente'
         });
@@ -1072,7 +1078,7 @@
             <button class="btn btn-subtle btn-sm" @click="abrirCmd">Buscar / Acción <span class="ct-mono muted">Ctrl K</span></button>
             <button class="btn btn-subtle btn-sm" @click="toggleDark">{{ dark ? 'Modo claro' : 'Modo oscuro' }}</button>
             <button v-if="!panelDer.abierto" class="btn btn-sm" @click="panelDer.abierto = true">Panel</button>
-            <span v-if="usuario" class="pill ct-mono">{{ usuario.nombre || usuario.usuario }}</span>
+            <span v-if="nombreUsuario" class="pill ct-mono">{{ nombreUsuario }}</span>
           </div>
         </header>
 
@@ -1241,7 +1247,7 @@
                     <h2 class="ct-display" style="font-size:22px;margin:0">Reporte Semanal de Ingeniería</h2>
                     <div class="ct-mono muted" style="font-size:12px">Del {{ fmtFecha(semanal.desde) }} al {{ fmtFecha(semanal.hasta) }}</div>
                   </div>
-                  <span v-if="usuario" class="ct-mono muted">{{ usuario.nombre || usuario.usuario }}</span>
+                  <span v-if="nombreUsuario" class="ct-mono muted">{{ nombreUsuario }}</span>
                 </div>
 
                 <div class="grid-4">
@@ -1424,7 +1430,7 @@
                       Abrir archivo .csv Proceq
                       <input type="file" accept=".csv" style="display:none" @change="abrirCsvGprLocal" />
                     </label>
-                    <select v-if="gprCatalogo.disponible && gprCatalogo.proyectos.length" class="input ct-mono" style="width:auto" @change="if($event.target.value) abrirScanServidor($event.target.value)">
+                    <select v-if="gprCatalogo.disponible && gprCatalogo.proyectos.length" class="input ct-mono" style="width:auto" @change="$event.target.value && abrirScanServidor($event.target.value)">
                       <option value="">Elegir escaneo en CATDIC_GPR_RAIZ...</option>
                       <optgroup v-for="gp in gprCatalogo.proyectos" :key="gp.name" :label="gp.name">
                         <option v-for="sc in gp.scans" :key="sc.rel" :value="sc.rel">{{ sc.id }} ({{ sc.size_kb }} KB)</option>
