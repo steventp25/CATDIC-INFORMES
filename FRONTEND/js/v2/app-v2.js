@@ -61,10 +61,36 @@
         estadosObra: {},
         planosObra: [],
         informesObra: [],
+        elementosDiseno: [],
         elementosCount: null,
         dudaSelId: null,
+        dudaFiltro: '',
+        dudaVistaDoc: 'auto', // 'auto' | 'pdf' | 'plano'
+        dudaContextoVisita: null,
+        dudaArchivoIdx: 0,
+        dudaRefs: null,
+        dudaPlanoIndice: null,
+        dudaPlanoPagina: 1,
         respuestaDuda: '',
+        respuestaFechaIso: '',
+        respuestaStpSel: '',
         enviandoDuda: false,
+
+        // Gemini IA (Extracción asistida de planos)
+        iaEstado: { configurada: false, modelo: 'gemini-2.5-flash', modelos_disponibles: ['gemini-2.5-flash', 'gemini-2.5-pro'] },
+        iaClaveInput: '',
+        iaHojas: [],
+        iaPaginasSel: [],
+        iaModeloSel: 'gemini-2.5-flash',
+        iaElementos: [],
+        iaProcesando: false,
+
+        // Modal Bitácora CATDIC-CAMPO (.catdic-visita.json) con previsualización
+        modalBitacora: false,
+        bitacoraFile: null,
+        bitacoraPreview: null,
+        bitacoraError: '',
+        subiendoBitacora: false,
 
         // Panel lateral derecho contextual
         panelDer: { abierto: true, tipo: 'pulso', payload: null },
@@ -146,10 +172,18 @@
         var id = this.obraActual.id;
         return (this.dudas || []).filter(function (d) { return d.proyecto_id === id; });
       },
+      dudasObraFiltradas: function () {
+        var q = (this.dudaFiltro || '').trim().toLowerCase();
+        if (!q) return this.dudasObra;
+        return this.dudasObra.filter(function (d) {
+          var txt = [d.pregunta, d.descripcion_pregunta, d.campo_afectado, d.visita_carpeta, d.id_elemento].join(' ').toLowerCase();
+          return txt.indexOf(q) >= 0;
+        });
+      },
       dudaSeleccionada: function () {
-        if (!this.dudasObra.length) return null;
+        if (!this.dudasObraFiltradas.length) return null;
         var sid = this.dudaSelId;
-        return this.dudasObra.find(function (d) { return d.id === sid; }) || this.dudasObra[0];
+        return this.dudasObraFiltradas.find(function (d) { return d.id === sid; }) || this.dudasObraFiltradas[0];
       },
       esLevantamiento: function () {
         return this.obraActual ? this.tipoDeObra(this.obraActual) === 'levantamiento' : false;
@@ -438,10 +472,17 @@
           self.informesObra = (r && r.informes) || [];
         }).catch(function () { self.informesObra = []; });
         C.api.get('/api/proyectos/' + encodeURIComponent(pid) + '/elementos').then(function (r) {
-          self.elementosCount = Array.isArray(r) ? r.length : (r && Array.isArray(r.elementos) ? r.elementos.length : null);
-        }).catch(function () { self.elementosCount = null; });
+          var lista = Array.isArray(r) ? r : (r && Array.isArray(r.elementos) ? r.elementos : []);
+          self.elementosDiseno = lista;
+          self.elementosCount = lista.length;
+        }).catch(function () { self.elementosDiseno = []; self.elementosCount = null; });
+        C.api.get('/api/proyectos/' + encodeURIComponent(pid) + '/visor/indice').then(function (idx) {
+          self.dudaPlanoIndice = idx || null;
+        }).catch(function () { self.dudaPlanoIndice = null; });
+        this.cargarEstadoIA(pid);
         var ds = this.dudas.filter(function (d) { return d.proyecto_id === pid; });
         this.dudaSelId = ds.length ? ds[0].id : null;
+        if (ds.length) this.cargarContextoDuda(ds[0]);
       },
 
       /* -------- Progreso: Pisos & Edificios -------- */
@@ -515,22 +556,143 @@
         this.guardarEstadoObra({ insumos_lev: ins });
       },
 
-      /* -------- Visitas, Paquete Campo v3 y Trabajos -------- */
-      subirPaqueteCampoFile: function (ev) {
+      /* -------- Visitas, Bitácoras CATDIC Campo v3 y Trabajos -------- */
+      abrirModalBitacora: function () {
+        this.bitacoraFile = null;
+        this.bitacoraPreview = null;
+        this.bitacoraError = '';
+        this.modalBitacora = true;
+      },
+
+      seleccionarArchivoBitacora: function (ev) {
         var self = this;
         var file = ev.target.files && ev.target.files[0];
         ev.target.value = '';
-        if (!file || !this.obraActual) return;
+        if (!file) return;
+        this.bitacoraError = '';
+        this.bitacoraFile = file;
+        var reader = new FileReader();
+        reader.onload = function () {
+          try {
+            var j = JSON.parse(String(reader.result || ''));
+            if (!j || typeof j !== 'object' || [1, 2, 3].indexOf(j.version) < 0) {
+              self.bitacoraError = 'El archivo no parece una bitácora de CATDIC Campo (version 1, 2 o 3).';
+              self.bitacoraPreview = null;
+              return;
+            }
+            var v = j.visita || {};
+            var els = Array.isArray(j.elementos) ? j.elementos : [];
+            self.bitacoraPreview = {
+              archivo: file.name,
+              pesoKb: (file.size / 1024).toFixed(1),
+              version: j.version,
+              modo: v.modo || 'supervision',
+              obra: j.obra || (j.proyecto && j.proyecto.nombre) || '—',
+              proyectoSuiteId: j.proyecto_suite_id || '',
+              fecha: v.fecha || '—',
+              nivel: v.nivel || '—',
+              clase: v.clase || '—',
+              supervisores: v.supervisores || '—',
+              ingCampo: v.ing_campo || '—',
+              observaciones: v.observaciones_bitacora || '',
+              elementos: els.map(function (el, idx) {
+                var f0 = Array.isArray(el.fotos) && el.fotos[0] ? el.fotos[0] : null;
+                return {
+                  idx: idx + 1,
+                  tipo: el.tipo || '—',
+                  id: el.id || '—',
+                  nivel: el.nivel || v.nivel || '—',
+                  ejes: el.ejes_texto || (el.ejes ? [el.ejes.letra_1, el.ejes.num_1].filter(Boolean).join('-') : '—'),
+                  estado: el.estado || '—',
+                  fotosCount: Array.isArray(el.fotos) ? el.fotos.length : 0,
+                  thumb: f0 && f0.base64 ? ('data:' + (f0.mime || 'image/jpeg') + ';base64,' + f0.base64) : ''
+                };
+              })
+            };
+          } catch (e) {
+            self.bitacoraError = 'No se pudo leer el JSON de la bitácora: ' + e.message;
+            self.bitacoraPreview = null;
+          }
+        };
+        reader.readAsText(file);
+      },
+
+      importarBitacoraConfirmada: function () {
+        var self = this;
+        if (!this.bitacoraFile || !this.obraActual) return;
+        this.subiendoBitacora = true;
         var fd = new FormData();
-        fd.append('archivo', file);
-        this.toast('Ingestando paquete CATDIC Campo...');
+        fd.append('archivo', this.bitacoraFile);
         C.api.enviarFormulario('/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) + '/paquete-campo', fd).then(function (r) {
+          self.subiendoBitacora = false;
+          self.modalBitacora = false;
           var res = r.resultado || {};
-          self.toast('Paquete ' + r.archivo + ' ingresado (' + (res.estado_bandeja || res.estado || res.modo || 'ok') + ')');
+          self.toast('Bitácora ' + r.archivo + ' importada (' + (res.estado_bandeja || res.estado || res.modo || 'ok') + ')');
           self.recargarTodo();
         }, function (err) {
-          self.toast('Error al subir paquete Campo: ' + err.mensaje);
+          self.subiendoBitacora = false;
+          self.bitacoraError = err.mensaje || 'Error al importar bitácora.';
         });
+      },
+
+      descargarBitacoraEjemplo: function () {
+        if (!this.obraActual) return;
+        var cvs = document.createElement('canvas');
+        cvs.width = 320; cvs.height = 200;
+        var ctx = cvs.getContext('2d');
+        ctx.fillStyle = '#253129'; ctx.fillRect(0, 0, 320, 200);
+        ctx.fillStyle = '#f2b705'; ctx.fillRect(0, 0, 320, 28);
+        ctx.fillStyle = '#171917'; ctx.font = 'bold 14px sans-serif'; ctx.fillText('CATDIC CAMPO v3 · FOTO DE PRUEBA', 12, 19);
+        ctx.fillStyle = '#eef0ee'; ctx.font = '13px monospace';
+        ctx.fillText('Obra: ' + this.obraActual.nombre, 14, 72);
+        ctx.fillText('Elemento: Columna C2 · Eje A-1 · Nivel S-2', 14, 102);
+        ctx.fillText('Seccion: 0.40 x 0.40 m · Estribos @10/15', 14, 132);
+        var b64 = cvs.toDataURL('image/jpeg', 0.85).split(',')[1];
+        var hoy = new Date().toISOString().slice(0, 10);
+        var paq = {
+          formato: 'catdic-paquete-visita',
+          version: 3,
+          generado_por: 'CATDIC Campo (ejemplo v3)',
+          generado_en: new Date().toISOString(),
+          obra: this.obraActual.nombre,
+          proyecto_suite_id: this.obraActual.id,
+          visita: {
+            id_cliente: 'ejemplo-' + Date.now(),
+            modo: 'supervision',
+            nombre: 'Supervision Verticales S-2 (Prueba Campo v3)',
+            fecha: hoy,
+            clase: 'Parcial',
+            nivel: 'S-2',
+            supervisores: this.nombreUsuario || 'Ing. Steven Tapia',
+            ing_campo: 'Residente de obra',
+            fecha_vaciado: '',
+            autorizacion: 'Aprobado con observaciones',
+            observaciones_bitacora: 'Bitácora de prueba v3 exportada para validar el flujo completo Campo -> Suite -> STP-MIVED.'
+          },
+          elementos: [
+            {
+              orden: 1,
+              id_elemento_cliente: 'itm_1',
+              tipo: 'COLUMNA',
+              id: 'C2',
+              nivel: 'S-2',
+              ejes: { caso: 'cruce_puntual', letra_1: 'A', letra_2: '', num_1: '1', num_2: '' },
+              ejes_texto: 'EJE A-1',
+              estado: 'Conforme',
+              descripcion: 'Acero longitudinal y estribos verificados en sitio.',
+              obra: { fila_stp: 'col', textos: { k: '8' }, medidas_acero: { c: 0.40, d: 0.40 } },
+              dimensiones: { cara_frontal: 0.40, cara_lateral: 0.40 },
+              hallazgos_visuales: [],
+              fotos: [{ id_foto: 'ph_1', numero: 1, archivo: 'foto_001.jpg', tomada_en: new Date().toISOString(), hora: '10:15 a. m.', mime: 'image/jpeg', base64: b64 }]
+            }
+          ]
+        };
+        var blob = new Blob([JSON.stringify(paq, null, 2)], { type: 'application/json' });
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = this.obraActual.id + '_bitacora_prueba.catdic-visita.json';
+        a.click();
+        this.toast('Bitácora de ejemplo descargada — ahora ábrela aquí arriba para ver la vista previa');
       },
 
       enviarFormularioVisita: function () {
@@ -606,22 +768,165 @@
         }, 1500);
       },
 
-      /* -------- Dudas (sub-pestaña dentro de Visitas) -------- */
-      responderDudaActual: function () {
+      /* -------- Dudas con Visor de Documento Real y Tabla Editable -------- */
+      seleccionarDuda: function (d) {
+        this.dudaSelId = d.id;
+        this.respuestaDuda = '';
+        this.respuestaFechaIso = '';
+        this.respuestaStpSel = '';
+        this.dudaArchivoIdx = 0;
+        this.dudaVistaDoc = 'auto';
+        this.cargarContextoDuda(d);
+      },
+
+      cargarContextoDuda: function (d) {
+        var self = this;
+        if (!d) return;
+        this.dudaContextoVisita = null;
+        this.dudaRefs = null;
+        if (d.visita_id) {
+          C.api.get('/api/suite/visitas/' + encodeURIComponent(d.visita_id) + '/contexto').then(function (ctx) {
+            self.dudaContextoVisita = ctx;
+            var pdfIdx = (ctx.archivos || []).findIndex(function (a) { return a.es_pdf && a.existe; });
+            self.dudaArchivoIdx = pdfIdx >= 0 ? pdfIdx : 0;
+          }).catch(function () { self.dudaContextoVisita = null; });
+        }
+        C.api.get('/api/dudas/' + encodeURIComponent(d.id) + '/refs').then(function (r) {
+          self.dudaRefs = r && r.refs ? r.refs : null;
+          if (self.dudaRefs && self.dudaRefs.plano && self.dudaRefs.plano.pagina) {
+            self.dudaPlanoPagina = Number(self.dudaRefs.plano.pagina) || 1;
+          }
+        }).catch(function () {});
+      },
+
+      urlArchivoVisita: function (visitaId, idx) {
+        return (window.CATDIC_API_BASE || '') + '/api/suite/visitas/' + encodeURIComponent(visitaId) + '/archivo?idx=' + (idx || 0);
+      },
+
+      urlHojaPlano: function (pid, pag) {
+        return (window.CATDIC_API_BASE || '') + '/api/proyectos/' + encodeURIComponent(pid) + '/visor/hojas/' + (pag || 1) + '.png?ancho=1200';
+      },
+
+      guardarFilaElementoVisita: function (el) {
+        var self = this;
+        if (!this.dudaContextoVisita) return;
+        var vid = this.dudaContextoVisita.visita.id;
+        C.api.patch('/api/suite/visitas/' + encodeURIComponent(vid) + '/elementos/' + encodeURIComponent(el.uid), {
+          etiqueta_original: el.etiqueta_original,
+          id_elemento: el.id_elemento,
+          tipo_elemento: el.tipo_elemento,
+          nivel: el.nivel,
+          ejes: el.ejes
+        }).then(function () {
+          self.toast('Fila ' + (el.id_elemento || el.etiqueta_original) + ' actualizada en la tabla');
+        }, function (err) { self.toast(err.mensaje); });
+      },
+
+      guardarFilaElementoDiseno: function (el) {
+        var self = this;
+        if (!this.obraActual) return;
+        C.api.patch('/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) + '/elementos-diseno/' + encodeURIComponent(el.uid), {
+          id_elemento: el.id_elemento,
+          tipo_elemento: el.tipo_elemento,
+          nivel_rango: el.nivel_rango,
+          ejes: el.ejes
+        }).then(function () {
+          self.toast('Elemento de diseño ' + el.id_elemento + ' guardado y confirmado');
+        }, function (err) { self.toast(err.mensaje); });
+      },
+
+      responderDudaConValor: function (valorTexto, stpLista) {
         var self = this;
         var d = this.dudaSeleccionada;
-        var txt = (this.respuestaDuda || '').trim();
+        var txt = String(valorTexto || '').trim();
         if (!d || !txt) return;
         this.enviandoDuda = true;
-        C.api.patch('/api/dudas/' + encodeURIComponent(d.id), { respuesta: txt }).then(function () {
+        var cuerpo = { respuesta: txt };
+        if (stpLista && stpLista.length) cuerpo.stp = stpLista;
+        C.api.patch('/api/dudas/' + encodeURIComponent(d.id), cuerpo).then(function () {
           self.enviandoDuda = false;
           self.respuestaDuda = '';
-          self.toast('Duda respondida y aplicada a la visita');
+          self.respuestaFechaIso = '';
+          self.toast('Duda #' + d.id + ' resuelta y aplicada');
           self.recargarTodo();
         }, function (err) {
           self.enviandoDuda = false;
           self.toast('No se pudo guardar respuesta: ' + err.mensaje);
         });
+      },
+
+      responderFechaDuda: function () {
+        if (!this.respuestaFechaIso) return;
+        var p = this.respuestaFechaIso.split('-');
+        if (p.length !== 3) return;
+        this.responderDudaConValor(p[2] + '/' + p[1] + '/' + p[0]);
+      },
+
+      responderDudaActual: function () {
+        this.responderDudaConValor(this.respuestaDuda);
+      },
+
+      /* -------- Extracción de Planos con Gemini IA -------- */
+      cargarEstadoIA: function (pid) {
+        var self = this;
+        C.api.get('/api/asistido/estado').then(function (e) {
+          self.iaEstado = e || self.iaEstado;
+          if (e && e.modelo) self.iaModeloSel = e.modelo;
+        }).catch(function () {});
+        if (!pid) return;
+        C.api.get('/api/proyectos/' + encodeURIComponent(pid) + '/asistido/hojas').then(function (r) {
+          self.iaHojas = (r && r.hojas) || [];
+        }).catch(function () { self.iaHojas = []; });
+        C.api.get('/api/proyectos/' + encodeURIComponent(pid) + '/asistido/elementos').then(function (r) {
+          self.iaElementos = (r && r.elementos) || [];
+        }).catch(function () { self.iaElementos = []; });
+      },
+
+      guardarClaveGemini: function () {
+        var self = this;
+        var k = (this.iaClaveInput || '').trim();
+        if (!k) return;
+        C.api.post('/api/suite/ia/clave', { clave: k }).then(function (r) {
+          self.iaClaveInput = '';
+          if (r && r.estado) self.iaEstado = r.estado;
+          self.toast('Clave Gemini guardada solo en tu perfil local (~/.gemini/config/)');
+        }, function (err) { self.toast(err.mensaje); });
+      },
+
+      toggleHojaIA: function (pag) {
+        var i = this.iaPaginasSel.indexOf(pag);
+        if (i >= 0) this.iaPaginasSel.splice(i, 1);
+        else if (this.iaPaginasSel.length < 10) this.iaPaginasSel.push(pag);
+      },
+
+      ejecutarExtraccionGemini: function () {
+        var self = this;
+        if (!this.obraActual || !this.iaPaginasSel.length) {
+          this.toast('Marca al menos 1 hoja del plano para extraer con Gemini IA');
+          return;
+        }
+        this.iaProcesando = true;
+        this.toast('Enviando ' + this.iaPaginasSel.length + ' hoja(s) a Gemini ' + this.iaModeloSel + '...');
+        C.api.post('/api/proyectos/' + encodeURIComponent(this.obraActual.id) + '/asistido/extraer-ia', {
+          paginas: this.iaPaginasSel.slice().sort(function (a, b) { return a - b; }),
+          modelo: this.iaModeloSel
+        }, { tiempo: 185000 }).then(function (r) {
+          self.iaProcesando = false;
+          self.toast('Extracción IA completada (' + ((r && r.hojas_ok) || self.iaPaginasSel.length) + ' hoja/s). Revisa y confirma el lote.');
+          self.cargarEstadoIA(self.obraActual.id);
+        }, function (err) {
+          self.iaProcesando = false;
+          self.toast('Error Gemini IA: ' + err.mensaje);
+        });
+      },
+
+      confirmarLoteIA: function () {
+        var self = this;
+        if (!this.obraActual) return;
+        C.api.post('/api/proyectos/' + encodeURIComponent(this.obraActual.id) + '/asistido/confirmar-lote', {}).then(function (r) {
+          self.toast('Lote IA confirmado (' + ((r && r.confirmados) || 0) + ' elementos listos para STP-MIVED)');
+          self.cargarDetalleObra(self.obraActual.id);
+        }, function (err) { self.toast(err.mensaje); });
       },
 
       /* -------- Visor GPR Proceq -------- */
@@ -1005,6 +1310,68 @@
               <div class="row" style="justify-content:flex-end;margin-top:8px">
                 <button class="btn" @click="modalEscl = false">Cancelar</button>
                 <button class="btn btn-yellow" @click="guardarNuevoPuntoEscl">Calcular y guardar</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Modal Bitácora CATDIC-CAMPO (.catdic-visita.json) -->
+        <div v-if="modalBitacora" class="modal-backdrop" @click.self="modalBitacora = false">
+          <div class="modal-box" style="max-width:740px">
+            <div class="modal-header">
+              <span class="ct-display" style="font-size:17px">Subir Bitácora de Obra · CATDIC Campo (.json)</span>
+              <button class="btn btn-sm" @click="modalBitacora = false">Cerrar</button>
+            </div>
+            <div class="modal-body stack-sm">
+              <div class="card-subtle row-between">
+                <div style="font-size:12px">
+                  <strong>Flujo CATDIC Campo → CATDIC Suite:</strong> exporta el archivo <code>.catdic-visita.json</code> desde tu celular/tablet en CATDIC Campo (v1, v2 o v3) y ábrelo aquí para previsualizar fotos, elementos y observaciones antes de importarlo.
+                </div>
+                <button class="btn btn-sm" @click="descargarBitacoraEjemplo">Descargar ejemplo v3</button>
+              </div>
+
+              <div class="row">
+                <label class="btn btn-yellow" style="cursor:pointer">
+                  Elegir archivo .catdic-visita.json
+                  <input type="file" accept=".json" style="display:none" @change="seleccionarArchivoBitacora" />
+                </label>
+                <span v-if="bitacoraFile" class="ct-mono muted" style="font-size:12px">{{ bitacoraFile.name }}</span>
+              </div>
+
+              <div v-if="bitacoraError" class="banner-err">{{ bitacoraError }}</div>
+
+              <div v-if="bitacoraPreview" class="stack-sm">
+                <div class="grid-4" style="font-size:12px">
+                  <div class="card-subtle"><div class="muted">Versión / Modo</div><strong class="ct-mono">v{{ bitacoraPreview.version }} · {{ bitacoraPreview.modo }}</strong></div>
+                  <div class="card-subtle"><div class="muted">Fecha / Clase</div><strong class="ct-mono">{{ fmtFecha(bitacoraPreview.fecha) }} · {{ bitacoraPreview.clase }}</strong></div>
+                  <div class="card-subtle"><div class="muted">Nivel</div><strong class="ct-mono">{{ bitacoraPreview.nivel }}</strong></div>
+                  <div class="card-subtle"><div class="muted">Elementos</div><strong class="ct-mono">{{ bitacoraPreview.elementos.length }} ({{ bitacoraPreview.pesoKb }} KB)</strong></div>
+                </div>
+                <div class="card-subtle" style="font-size:12px">
+                  <div><strong>Obra:</strong> {{ bitacoraPreview.obra }} · <strong>Supervisor:</strong> {{ bitacoraPreview.supervisores }} · <strong>Residente:</strong> {{ bitacoraPreview.ingCampo }}</div>
+                  <div v-if="bitacoraPreview.observaciones" class="muted" style="margin-top:4px">{{ bitacoraPreview.observaciones }}</div>
+                </div>
+                <div class="table-wrap" style="max-height:240px;overflow-y:auto">
+                  <table>
+                    <thead><tr><th>Foto</th><th>Tipo / ID</th><th>Nivel</th><th>Ejes</th><th>Estado</th></tr></thead>
+                    <tbody>
+                      <tr v-for="el in bitacoraPreview.elementos" :key="el.idx">
+                        <td><img v-if="el.thumb" :src="el.thumb" style="width:54px;height:38px;object-fit:cover;border-radius:4px;border:1px solid var(--line)" /><span v-else class="muted">—</span></td>
+                        <td><strong>{{ el.tipo }} {{ el.id }}</strong><div class="ct-mono muted" style="font-size:11px">{{ el.fotosCount }} foto(s)</div></td>
+                        <td class="ct-mono">{{ el.nivel }}</td>
+                        <td class="ct-mono">{{ el.ejes }}</td>
+                        <td><span class="pill" :class="pillClase(el.estado)">{{ el.estado }}</span></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="row" style="justify-content:flex-end;margin-top:8px">
+                <button class="btn" @click="modalBitacora = false">Cancelar</button>
+                <button class="btn btn-yellow" :disabled="!bitacoraPreview || subiendoBitacora" @click="importarBitacoraConfirmada">
+                  {{ subiendoBitacora ? 'Importando...' : 'Importar bitácora a esta obra' }}
+                </button>
               </div>
             </div>
           </div>
@@ -1518,10 +1885,7 @@
                     </button>
                   </div>
                   <div class="row">
-                    <label class="btn btn-yellow" style="cursor:pointer">
-                      + Subir Paquete CATDIC Campo (.json)
-                      <input type="file" accept=".json" style="display:none" @change="subirPaqueteCampoFile" />
-                    </label>
+                    <button class="btn btn-yellow" @click="abrirModalBitacora">+ Subir Bitácora CATDIC Campo (.json)</button>
                     <button class="btn" @click="modalSubirVisita = true">+ Subir PDF / fotos</button>
                   </div>
                 </div>
@@ -1538,46 +1902,169 @@
                       <div style="font-weight:600">{{ v.nombre_carpeta || 'Visita de obra' }}</div>
                     </div>
                     <div class="row" @click.stop>
-                      <button v-if="v.estado === 'Con dudas'" class="btn btn-yellow btn-sm" @click="visitasSub = 'dudas'">Resolver dudas</button>
+                      <button v-if="v.estado === 'Con dudas'" class="btn btn-yellow btn-sm" @click="visitasSub = 'dudas'; dudaFiltro = v.nombre_carpeta || ''">Resolver dudas</button>
                       <button v-else-if="v.estado === 'Procesada'" class="btn btn-subtle btn-sm" @click="regenerarVisita(v.id)">Regenerar STP v+</button>
-                      <button v-else class="btn btn-yellow btn-sm" @click="procesarVisita(v.id)">Procesar</button>
+                      <button v-else class="btn btn-yellow btn-sm" @click="procesarVisita(v.id)">Procesar y generar PDF</button>
                     </div>
                   </div>
                   <div v-if="!visitasObra.length" class="card muted" style="text-align:center;padding:28px">
-                    No hay visitas aún. Sube un archivo <code>.catdic-visita.json</code> desde CATDIC Campo o un PDF de visita arriba.
+                    No hay visitas aún. Sube una bitácora <code>.catdic-visita.json</code> desde CATDIC Campo o un PDF de visita arriba.
                   </div>
                 </div>
 
-                <!-- Sub-pestaña Dudas (Split-Pane dentro de Visitas) -->
-                <div v-else>
-                  <div v-if="dudasObra.length" class="grid-split">
-                    <div class="stack-sm">
-                      <button v-for="d in dudasObra" :key="d.id" class="card card-clickable" style="text-align:left" :style="dudaSeleccionada && dudaSeleccionada.id === d.id ? 'border-color:var(--accent)' : ''" @click="dudaSelId = d.id; respuestaDuda = ''">
+                <!-- Sub-pestaña Dudas: VISOR DE DOCUMENTO REAL + TABLA EDITABLE EN VIVO -->
+                <div v-else class="stack-sm">
+                  <div class="row-between">
+                    <input v-model="dudaFiltro" class="input" style="max-width:360px" placeholder="Filtrar dudas por visita, campo o texto..." />
+                    <span class="ct-mono muted" style="font-size:12px">{{ dudasObraFiltradas.length }} de {{ dudasObra.length }} duda(s) abierta(s)</span>
+                  </div>
+                  <div v-if="dudasObraFiltradas.length" style="display:grid;grid-template-columns:320px minmax(0,1fr);gap:14px;align-items:start">
+                    <!-- Lista izquierda -->
+                    <div class="stack-sm" style="max-height:760px;overflow-y:auto;padding-right:4px">
+                      <button v-for="d in dudasObraFiltradas" :key="d.id" class="card card-clickable" style="text-align:left;padding:12px" :style="dudaSeleccionada && dudaSeleccionada.id === d.id ? 'border-color:var(--accent);background:var(--accent-soft)' : ''" @click="seleccionarDuda(d)">
                         <div class="row-between">
                           <span class="pill ct-mono" :class="d.categoria === 'DUDA_BLOQUEANTE' ? 'pill-warn' : 'pill-info'">{{ d.categoria === 'DUDA_BLOQUEANTE' ? 'Bloqueante' : 'Hallazgo' }}</span>
                           <span class="ct-mono muted" style="font-size:11px">{{ d.campo_afectado || 'General' }}</span>
                         </div>
-                        <div style="font-weight:600;margin-top:6px">{{ d.descripcion_pregunta }}</div>
+                        <div style="font-weight:600;font-size:12.5px;margin-top:6px">{{ d.pregunta || d.descripcion_pregunta || 'Duda sin texto' }}</div>
+                        <div v-if="d.visita_carpeta" class="ct-mono muted" style="font-size:11px;margin-top:4px">{{ d.visita_carpeta }}</div>
                       </button>
                     </div>
-                    <div v-if="dudaSeleccionada" class="card stack-sm">
-                      <div class="row-between" style="border-bottom:1px solid var(--line);padding-bottom:10px">
-                        <div>
-                          <div class="ct-display" style="font-size:18px">{{ dudaSeleccionada.campo_afectado || 'Duda de obra' }}</div>
-                          <div class="ct-mono muted" style="font-size:11.5px">ID #{{ dudaSeleccionada.id }} · {{ dudaSeleccionada.categoria }}</div>
+
+                    <!-- Panel derecho: Documento abierto + control exacto + tabla editable -->
+                    <div v-if="dudaSeleccionada" class="stack">
+                      <!-- 1. Enunciado + Control exacto de resolución -->
+                      <div class="card stack-sm">
+                        <div class="row-between" style="border-bottom:1px solid var(--line);padding-bottom:8px">
+                          <div>
+                            <div class="ct-display" style="font-size:18px">{{ dudaSeleccionada.visita_carpeta || dudaSeleccionada.campo_afectado || 'Duda de obra' }}</div>
+                            <div class="ct-mono muted" style="font-size:11.5px">Duda #{{ dudaSeleccionada.id }} · Campo: <strong>{{ dudaSeleccionada.campo_afectado }}</strong> · {{ dudaSeleccionada.categoria }}</div>
+                          </div>
+                          <div class="row">
+                            <button class="btn btn-sm" :class="{ 'btn-yellow': dudaVistaDoc !== 'plano' }" @click="dudaVistaDoc = 'pdf'">Documento visita</button>
+                            <button class="btn btn-sm" :class="{ 'btn-yellow': dudaVistaDoc === 'plano' }" @click="dudaVistaDoc = 'plano'">Plano estructural</button>
+                          </div>
                         </div>
-                        <span class="pill pill-warn">Abierta</span>
+
+                        <div style="font-size:14px;font-weight:500">{{ dudaSeleccionada.pregunta || dudaSeleccionada.descripcion_pregunta }}</div>
+
+                        <!-- Control inteligente según el tipo exacto de duda -->
+                        <div v-if="dudaSeleccionada.categoria === 'HALLAZGO_INTERNO'" class="row">
+                          <button class="btn btn-yellow" :disabled="enviandoDuda" @click="responderDudaConValor('Revisado')">Marcar hallazgo como revisado</button>
+                        </div>
+
+                        <div v-else-if="dudaSeleccionada.campo_afectado === 'fecha_visita'" class="row">
+                          <label class="muted" style="font-size:12px">Fecha real del documento:</label>
+                          <input type="date" v-model="respuestaFechaIso" class="input" style="width:auto" />
+                          <button class="btn btn-yellow" :disabled="enviandoDuda || !respuestaFechaIso" @click="responderFechaDuda">Aplicar fecha</button>
+                        </div>
+
+                        <div v-else-if="dudaSeleccionada.campo_afectado === 'clase'" class="row">
+                          <span class="muted" style="font-size:12px">Elige la clase de esta visita:</span>
+                          <button class="btn btn-yellow" :disabled="enviandoDuda" @click="responderDudaConValor('Parcial')">Parcial</button>
+                          <button class="btn btn-yellow" :disabled="enviandoDuda" @click="responderDudaConValor('Completivo')">Completivo</button>
+                        </div>
+
+                        <div v-else-if="dudaSeleccionada.campo_afectado === 'estado'" class="stack-sm">
+                          <div v-if="dudaContextoVisita && dudaContextoVisita.stp_candidatos && dudaContextoVisita.stp_candidatos.length" class="row">
+                            <select v-model="respuestaStpSel" class="input ct-mono" style="max-width:340px">
+                              <option value="">Selecciona el STP correspondiente...</option>
+                              <option v-for="(g, gi) in dudaContextoVisita.stp_candidatos" :key="gi" :value="JSON.stringify(g)">{{ g.join(' + ') }}</option>
+                            </select>
+                            <button class="btn btn-yellow" :disabled="enviandoDuda || (dudaContextoVisita.stp_candidatos.length > 1 && !respuestaStpSel)" @click="responderDudaConValor('corresponde', respuestaStpSel ? JSON.parse(respuestaStpSel) : null)">Sí corresponde (Procesada)</button>
+                          </div>
+                          <div>
+                            <button class="btn btn-subtle" :disabled="enviandoDuda" @click="responderDudaConValor('no corresponde')">No corresponde (dejar Sin procesar)</button>
+                          </div>
+                        </div>
+
+                        <div v-else-if="dudaSeleccionada.campo_afectado === 'archivos_json'" class="card-subtle row-between">
+                          <span style="font-size:12px">Falta el PDF en la carpeta de esta visita. Puedes subirlo ahora mismo o sincronizar Dropbox:</span>
+                          <button class="btn btn-yellow btn-sm" @click="modalSubirVisita = true">+ Subir PDF</button>
+                        </div>
+
+                        <div v-else class="stack-sm">
+                          <div v-if="dudaSeleccionada.campo_confirmable" class="card-subtle ct-mono" style="font-size:12px">
+                            Elemento: <strong>{{ dudaSeleccionada.campo_confirmable.id_elemento }}</strong> · Campo: <strong>{{ dudaSeleccionada.campo_confirmable.campo }}</strong> · Valor actual: <strong>{{ dudaSeleccionada.campo_confirmable.valor || 'pendiente' }}</strong>
+                          </div>
+                          <div class="row">
+                            <input v-model="respuestaDuda" class="input" style="flex:1" placeholder="Escribe el valor exacto confirmado del documento..." @keyup.enter="responderDudaActual" />
+                            <button class="btn btn-yellow" :disabled="enviandoDuda || !respuestaDuda.trim()" @click="responderDudaActual">Confirmar</button>
+                          </div>
+                        </div>
                       </div>
-                      <div style="font-size:14px">{{ dudaSeleccionada.descripcion_pregunta }}</div>
-                      <textarea v-model="respuestaDuda" rows="3" class="input" placeholder="Escribe la respuesta técnica válida (se aplica a la visita y queda auditada)..."></textarea>
-                      <div>
-                        <button class="btn btn-yellow" :disabled="enviandoDuda || !respuestaDuda.trim()" @click="responderDudaActual">
-                          {{ enviandoDuda ? 'Guardando...' : 'Confirmar respuesta' }}
-                        </button>
+
+                      <!-- 2. VISOR DEL DOCUMENTO REAL EMBEBIDO (PDF de la visita O Hoja PNG del plano) -->
+                      <div class="card stack-sm" v-if="dudaVistaDoc !== 'plano' && dudaContextoVisita && dudaContextoVisita.archivos && dudaContextoVisita.archivos.length">
+                        <div class="row-between">
+                          <div class="row">
+                            <strong class="ct-display" style="font-size:15px">Documento de la Visita</strong>
+                            <button v-for="ar in dudaContextoVisita.archivos" :key="ar.idx" class="btn btn-sm" :class="{ 'btn-yellow': dudaArchivoIdx === ar.idx }" @click="dudaArchivoIdx = ar.idx">{{ ar.nombre }}</button>
+                          </div>
+                          <a v-if="dudaContextoVisita.archivos[dudaArchivoIdx] && dudaContextoVisita.archivos[dudaArchivoIdx].existe" :href="urlArchivoVisita(dudaContextoVisita.visita.id, dudaArchivoIdx)" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir en pestaña ↗</a>
+                        </div>
+                        <div v-if="dudaContextoVisita.archivos[dudaArchivoIdx] && dudaContextoVisita.archivos[dudaArchivoIdx].existe">
+                          <iframe v-if="dudaContextoVisita.archivos[dudaArchivoIdx].es_pdf" :src="urlArchivoVisita(dudaContextoVisita.visita.id, dudaArchivoIdx)" style="width:100%;height:480px;border:1px solid var(--line);border-radius:8px;background:#fff"></iframe>
+                          <img v-else :src="urlArchivoVisita(dudaContextoVisita.visita.id, dudaArchivoIdx)" style="max-width:100%;max-height:480px;border-radius:8px;border:1px solid var(--line)" />
+                        </div>
+                        <div v-else class="card-subtle muted" style="font-size:12px">
+                          Archivo registrado en la BD pero no accesible localmente en: <code>{{ dudaContextoVisita.archivos[dudaArchivoIdx] && dudaContextoVisita.archivos[dudaArchivoIdx].ruta }}</code>
+                        </div>
+                      </div>
+
+                      <div class="card stack-sm" v-else-if="dudaPlanoIndice && dudaPlanoIndice.total_paginas">
+                        <div class="row-between">
+                          <strong class="ct-display" style="font-size:15px">Plano Estructural · Hoja {{ dudaPlanoPagina }} / {{ dudaPlanoIndice.total_paginas }}</strong>
+                          <div class="row">
+                            <button class="btn btn-sm" :disabled="dudaPlanoPagina <= 1" @click="dudaPlanoPagina--">← Hoja</button>
+                            <button class="btn btn-sm" :disabled="dudaPlanoPagina >= dudaPlanoIndice.total_paginas" @click="dudaPlanoPagina++">Hoja →</button>
+                            <a :href="urlHojaPlano(obraActual.id, dudaPlanoPagina)" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir hoja ↗</a>
+                          </div>
+                        </div>
+                        <img :src="urlHojaPlano(obraActual.id, dudaPlanoPagina)" style="width:100%;max-height:500px;object-fit:contain;border-radius:8px;border:1px solid var(--line);background:#fff" />
+                      </div>
+
+                      <!-- 3. TABLA EDITABLE EN VIVO (elementos_visita o elementos_diseno) -->
+                      <div v-if="dudaContextoVisita && dudaContextoVisita.elementos && dudaContextoVisita.elementos.length" class="table-wrap">
+                        <div class="table-head-bar">
+                          <strong>Tabla editable de elementos de esta visita ({{ dudaContextoVisita.elementos.length }} filas)</strong>
+                          <span class="muted">Edita directo en las celdas y pulsa Guardar</span>
+                        </div>
+                        <table>
+                          <thead><tr><th>Etiqueta</th><th>ID Elemento</th><th>Tipo</th><th>Nivel</th><th>Ejes</th><th></th></tr></thead>
+                          <tbody>
+                            <tr v-for="el in dudaContextoVisita.elementos" :key="el.uid">
+                              <td><input v-model="el.etiqueta_original" class="input" style="padding:4px 6px" /></td>
+                              <td><input v-model="el.id_elemento" class="input ct-mono" style="padding:4px 6px" /></td>
+                              <td><input v-model="el.tipo_elemento" class="input" style="padding:4px 6px" /></td>
+                              <td><input v-model="el.nivel" class="input ct-mono" style="padding:4px 6px;width:82px" /></td>
+                              <td><input v-model="el.ejes" class="input ct-mono" style="padding:4px 6px" /></td>
+                              <td><button class="btn btn-yellow btn-sm" @click="guardarFilaElementoVisita(el)">Guardar</button></td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+
+                      <div v-else-if="elementosDiseno.length" class="table-wrap">
+                        <div class="table-head-bar">
+                          <strong>Tabla editable de elementos de diseño del plano (mostrando primeros 20 de {{ elementosDiseno.length }})</strong>
+                        </div>
+                        <table>
+                          <thead><tr><th>ID</th><th>Tipo</th><th>Nivel / Rango</th><th>Ejes</th><th></th></tr></thead>
+                          <tbody>
+                            <tr v-for="el in elementosDiseno.slice(0, 20)" :key="el.uid">
+                              <td><input v-model="el.id_elemento" class="input ct-mono" style="padding:4px 6px;width:85px" /></td>
+                              <td><input v-model="el.tipo_elemento" class="input" style="padding:4px 6px" /></td>
+                              <td><input v-model="el.nivel_rango" class="input ct-mono" style="padding:4px 6px" /></td>
+                              <td><input v-model="el.ejes" class="input ct-mono" style="padding:4px 6px" /></td>
+                              <td><button class="btn btn-yellow btn-sm" @click="guardarFilaElementoDiseno(el)">Guardar</button></td>
+                            </tr>
+                          </tbody>
+                        </table>
                       </div>
                     </div>
                   </div>
-                  <div v-else class="card muted" style="text-align:center;padding:28px">No hay dudas abiertas en esta obra.</div>
+                  <div v-else class="card muted" style="text-align:center;padding:28px">No hay dudas abiertas con ese filtro.</div>
                 </div>
               </div>
 
@@ -1722,7 +2209,40 @@
                   </div>
                   <div class="row">
                     <button class="btn btn-yellow" @click="subirPlanosObra">Subir planos</button>
-                    <button class="btn btn-subtle" @click="extraerDisenoPlano">Extraer diseño</button>
+                    <button class="btn btn-subtle" @click="extraerDisenoPlano">Extraer tablas (código)</button>
+                  </div>
+
+                  <div class="divider"></div>
+                  <!-- EXTRACCIÓN CON GEMINI IA PARA GENERACIÓN DE INFORMES -->
+                  <div class="row-between">
+                    <span class="ct-display" style="font-size:15px">Extracción con Gemini IA</span>
+                    <span class="pill ct-mono" :class="iaEstado.configurada ? 'pill-ok' : 'pill-warn'">
+                      {{ iaEstado.configurada ? ('Conectada · ' + iaEstado.modelo) : 'Sin clave API local' }}
+                    </span>
+                  </div>
+                  <div v-if="!iaEstado.configurada" class="card-subtle stack-sm" style="font-size:12px">
+                    <div>Pega tu <strong>Google Gemini API Key</strong> (se guarda solo en <code>C:\\Users\\Steve\\.gemini\\config\\gemini_api_key.txt</code>, nunca en git ni Drive):</div>
+                    <div class="row">
+                      <input type="password" v-model="iaClaveInput" class="input ct-mono" style="flex:1" placeholder="AIza..." />
+                      <button class="btn btn-yellow btn-sm" @click="guardarClaveGemini">Guardar clave local</button>
+                    </div>
+                  </div>
+                  <div v-if="iaHojas.length" class="stack-sm" style="font-size:12px">
+                    <div class="muted">Selecciona las hojas de cuadros/tablas (máx. 10) para leer con Gemini IA:</div>
+                    <div class="row">
+                      <button v-for="h in iaHojas" :key="h.pagina" class="btn btn-sm ct-mono" :class="{ 'btn-yellow': iaPaginasSel.indexOf(h.pagina) >= 0 }" @click="toggleHojaIA(h.pagina)">
+                        p{{ h.pagina }}{{ h.elementos_ia ? (' (' + h.elementos_ia + ')') : '' }}
+                      </button>
+                    </div>
+                    <div class="row">
+                      <select v-model="iaModeloSel" class="input ct-mono" style="width:auto">
+                        <option v-for="m in (iaEstado.modelos_disponibles || ['gemini-2.5-flash'])" :key="m" :value="m">{{ m }}</option>
+                      </select>
+                      <button class="btn btn-yellow" :disabled="iaProcesando || !iaEstado.configurada || !iaPaginasSel.length" @click="ejecutarExtraccionGemini">
+                        {{ iaProcesando ? 'Leyendo con Gemini...' : 'Extraer hojas con Gemini IA' }}
+                      </button>
+                      <button v-if="iaElementos.length" class="btn btn-subtle" @click="confirmarLoteIA">Confirmar lote IA ({{ iaElementos.length }})</button>
+                    </div>
                   </div>
                 </section>
 

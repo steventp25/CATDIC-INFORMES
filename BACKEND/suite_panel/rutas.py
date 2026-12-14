@@ -14,11 +14,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 import config
 from database import get_connection, usuario_auditoria
 from identidad.guardia import obras_del_usuario
+from plano.asistido import lector_api
 from sync import paquete_visita
 
 router = APIRouter(prefix="/api/suite", tags=["suite-v2"])
@@ -456,4 +458,222 @@ def leer_scan_gpr(rel: str = Query(..., min_length=1)):
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     return {"id": objetivo.stem, "rel": rel, **datos}
+
+
+# ---------- Contexto de documento y tabla editable para Mesa de Dudas ----------
+
+def _parse_json_seguro(texto, defecto):
+    try:
+        val = json.loads(texto or "")
+        return val if isinstance(val, type(defecto)) else defecto
+    except (TypeError, ValueError):
+        return defecto
+
+
+def _archivos_de_visita(visita_row: Dict[str, Any]) -> List[Dict[str, Any]]:
+    raw = _parse_json_seguro(visita_row.get("archivos_json"), [])
+    out = []
+    for idx, item in enumerate(raw):
+        if isinstance(item, dict):
+            ruta = str(item.get("ruta") or "")
+            nombre = str(item.get("nombre") or (Path(ruta).name if ruta else f"Archivo {idx + 1}"))
+        else:
+            ruta = str(item or "")
+            nombre = Path(ruta).name if ruta else f"Archivo {idx + 1}"
+        p = Path(ruta) if ruta else None
+        existe = bool(p and p.is_file())
+        out.append({
+            "idx": idx,
+            "nombre": nombre,
+            "ruta": ruta,
+            "existe": existe,
+            "es_pdf": nombre.lower().endswith(".pdf"),
+            "es_imagen": nombre.lower().endswith((".jpg", ".jpeg", ".png", ".webp")),
+        })
+    return out
+
+
+@router.get("/visitas/{visita_id}/contexto")
+def contexto_visita(visita_id: str):
+    """Devuelve visita, archivos (para visor PDF inline), STP candidatos y tabla editable elementos_visita."""
+    conn = get_connection()
+    try:
+        v = conn.execute("SELECT * FROM visitas WHERE id = ?", (visita_id,)).fetchone()
+        if v is None:
+            raise HTTPException(status_code=404, detail="Visita no encontrada.")
+        vd = dict(v)
+        origen = _parse_json_seguro(vd.get("origen_datos_json"), {})
+        elementos = [
+            dict(r) for r in conn.execute(
+                """SELECT uid, visita_id, orden_en_log, etiqueta_original, id_elemento,
+                          tipo_elemento, nivel, ejes, fotos_json, medidas_acero_campo_json,
+                          elemento_diseno_uid
+                   FROM elementos_visita WHERE visita_id = ? ORDER BY orden_en_log ASC, uid ASC""",
+                (visita_id,),
+            ).fetchall()
+        ]
+        for el in elementos:
+            el["fotos_count"] = len(_parse_json_seguro(el.get("fotos_json"), []))
+            el["medidas_acero"] = _parse_json_seguro(el.get("medidas_acero_campo_json"), {})
+        return {
+            "visita": {
+                "id": vd["id"],
+                "proyecto_id": vd["proyecto_id"],
+                "numero": vd.get("numero"),
+                "nombre_carpeta": vd.get("nombre_carpeta"),
+                "fecha_visita": vd.get("fecha_visita"),
+                "clase": vd.get("clase"),
+                "estado": vd.get("estado"),
+            },
+            "archivos": _archivos_de_visita(vd),
+            "stp_candidatos": origen.get("stp_candidatos") if isinstance(origen.get("stp_candidatos"), list) else [],
+            "elementos": elementos,
+        }
+    finally:
+        conn.close()
+
+
+@router.get("/visitas/{visita_id}/archivo")
+def abrir_archivo_visita(visita_id: str, idx: int = Query(0, ge=0)):
+    """Sirve en modo solo lectura (inline) únicamente un archivo registrado en visitas.archivos_json."""
+    conn = get_connection()
+    try:
+        v = conn.execute("SELECT archivos_json FROM visitas WHERE id = ?", (visita_id,)).fetchone()
+        if v is None:
+            raise HTTPException(status_code=404, detail="Visita no encontrada.")
+        archivos = _archivos_de_visita(dict(v))
+    finally:
+        conn.close()
+    if idx >= len(archivos):
+        raise HTTPException(status_code=404, detail="Archivo de visita no encontrado.")
+    item = archivos[idx]
+    p = Path(item["ruta"])
+    if not item["existe"] or not p.is_file():
+        raise HTTPException(status_code=404, detail="El archivo ya no está accesible en la carpeta local/Dropbox.")
+    media = "application/pdf" if item["es_pdf"] else ("image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "application/octet-stream")
+    if p.suffix.lower() == ".png":
+        media = "image/png"
+    return FileResponse(p, media_type=media, filename=p.name, content_disposition_type="inline")
+
+
+class ElementoVisitaUpdate(BaseModel):
+    etiqueta_original: Optional[str] = None
+    id_elemento: Optional[str] = None
+    tipo_elemento: Optional[str] = None
+    nivel: Optional[str] = None
+    ejes: Optional[str] = None
+
+
+@router.patch("/visitas/{visita_id}/elementos/{uid}")
+def editar_elemento_visita(visita_id: str, uid: str, cuerpo: ElementoVisitaUpdate):
+    """Permite editar en vivo una fila de elementos_visita desde la Mesa de Dudas (con auditoría)."""
+    cambios = {k: str(v).strip() for k, v in cuerpo.model_dump(exclude_unset=True).items() if v is not None}
+    if not cambios:
+        raise HTTPException(status_code=400, detail="No hay campos para actualizar.")
+    conn = get_connection()
+    try:
+        prev = conn.execute(
+            "SELECT * FROM elementos_visita WHERE uid = ? AND visita_id = ?",
+            (uid, visita_id),
+        ).fetchone()
+        if prev is None:
+            raise HTTPException(status_code=404, detail="Elemento de visita no encontrado.")
+        sets = ", ".join(f"{k} = ?" for k in cambios)
+        conn.execute(
+            f"UPDATE elementos_visita SET {sets} WHERE uid = ? AND visita_id = ?",
+            (*cambios.values(), uid, visita_id),
+        )
+        detalle = {k: {"anterior": prev[k], "nuevo": v} for k, v in cambios.items()}
+        conn.execute(
+            """INSERT INTO auditoria (fecha_hora, usuario, modulo, accion, entidad_id, detalle_json)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                datetime.now().isoformat(),
+                usuario_auditoria(),
+                "MESA_DUDAS",
+                "EDITAR_ELEMENTO_VISITA",
+                uid,
+                json.dumps({"visita_id": visita_id, "cambios": detalle}, ensure_ascii=False),
+            ),
+        )
+        conn.commit()
+        nuevo = dict(conn.execute("SELECT * FROM elementos_visita WHERE uid = ?", (uid,)).fetchone())
+        return {"status": "ok", "elemento": nuevo}
+    finally:
+        conn.close()
+
+
+class ElementoDisenoUpdate(BaseModel):
+    id_elemento: Optional[str] = None
+    tipo_elemento: Optional[str] = None
+    nivel_rango: Optional[str] = None
+    ejes: Optional[str] = None
+    datos_diseno: Optional[Dict[str, Any]] = None
+
+
+@router.patch("/proyectos/{proyecto_id}/elementos-diseno/{uid}")
+def editar_elemento_diseno(proyecto_id: str, uid: str, cuerpo: ElementoDisenoUpdate):
+    """Permite editar y confirmar campos de la tabla elementos_diseno directamente junto al plano."""
+    conn = get_connection()
+    try:
+        prev = conn.execute(
+            "SELECT * FROM elementos_diseno WHERE uid = ? AND proyecto_id = ?",
+            (uid, proyecto_id),
+        ).fetchone()
+        if prev is None:
+            raise HTTPException(status_code=404, detail="Elemento de diseño no encontrado.")
+        datos_act = _parse_json_seguro(prev["datos_diseno_json"], {})
+        estados_act = _parse_json_seguro(prev["estado_campos_json"], {})
+        cambios_col = {}
+        for col in ("id_elemento", "tipo_elemento", "nivel_rango", "ejes"):
+            val = getattr(cuerpo, col)
+            if val is not None:
+                cambios_col[col] = str(val).strip()
+        if cuerpo.datos_diseno:
+            for k, v in cuerpo.datos_diseno.items():
+                datos_act[k] = v
+                estados_act[k] = "confirmado"
+            cambios_col["datos_diseno_json"] = json.dumps(datos_act, ensure_ascii=False)
+            cambios_col["estado_campos_json"] = json.dumps(estados_act, ensure_ascii=False)
+        if not cambios_col:
+            raise HTTPException(status_code=400, detail="No hay campos para actualizar.")
+        sets = ", ".join(f"{k} = ?" for k in cambios_col)
+        conn.execute(
+            f"UPDATE elementos_diseno SET {sets}, actualizado = CURRENT_TIMESTAMP WHERE uid = ? AND proyecto_id = ?",
+            (*cambios_col.values(), uid, proyecto_id),
+        )
+        conn.execute(
+            """INSERT INTO auditoria (fecha_hora, usuario, modulo, accion, entidad_id, detalle_json)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                datetime.now().isoformat(),
+                usuario_auditoria(),
+                "PLANO_DISENO",
+                "EDITAR_ELEMENTO_DISENO",
+                uid,
+                json.dumps({"proyecto_id": proyecto_id, "campos": sorted(cambios_col.keys())}, ensure_ascii=False),
+            ),
+        )
+        conn.commit()
+        return {"status": "ok", "uid": uid}
+    finally:
+        conn.close()
+
+
+class ClaveIAPayload(BaseModel):
+    clave: str = Field(..., min_length=10)
+
+
+@router.post("/ia/clave")
+def guardar_clave_gemini_local(cuerpo: ClaveIAPayload):
+    """Guarda GEMINI_API_KEY únicamente en el perfil local (~/.gemini/config/gemini_api_key.txt),
+    nunca en el repositorio ni en carpetas sincronizadas (Regla de Oro #3)."""
+    clave = cuerpo.clave.strip()
+    if not clave or " " in clave:
+        raise HTTPException(status_code=422, detail="Formato de clave API no válido.")
+    ruta = lector_api._ruta_key_local()
+    ruta.parent.mkdir(parents=True, exist_ok=True)
+    ruta.write_text(clave + "\n", encoding="utf-8")
+    return {"status": "ok", "estado": lector_api.estado_api()}
+
 

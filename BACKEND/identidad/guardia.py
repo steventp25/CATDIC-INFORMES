@@ -167,13 +167,25 @@ POLITICAS = {
     # Visitas (visitas_obra.py)
     ("POST", "/api/proyectos/{proyecto_id}/visitas"): Politica(PREPARAR, _P),
     ("POST", "/api/proyectos/{proyecto_id}/dropbox"): Politica(PREPARAR, _P),
-    # S6 Suite v2 (suite_panel/rutas.py): estado de progreso/cierre/esclerometría, Campo v3 UI, semanal y GPR
+    # S6 Suite v2 (suite_panel/rutas.py): estado de progreso/cierre/esclerometría, Campo v3 UI, semanal, GPR y contexto Dudas
     ("GET", "/api/suite/proyectos/{proyecto_id}/estado"): Politica(CONSULTAR, _P),
     ("PUT", "/api/suite/proyectos/{proyecto_id}/estado"): Politica(PREPARAR, _P),
     ("POST", "/api/suite/proyectos/{proyecto_id}/paquete-campo"): Politica(PREPARAR, _P),
     ("GET", "/api/suite/semanal"): Politica(filtra=True),
     ("GET", "/api/suite/gpr/catalogo"): Politica(filtra=True),
     ("GET", "/api/suite/gpr/scan"): Politica(filtra=True),
+    ("GET", "/api/suite/visitas/{visita_id}/contexto"): Politica(CONSULTAR, _visita),
+    ("GET", "/api/suite/visitas/{visita_id}/archivo"): Politica(CONSULTAR, _visita),
+    ("PATCH", "/api/suite/visitas/{visita_id}/elementos/{uid}"): Politica(PREPARAR, _visita),
+    ("PATCH", "/api/suite/proyectos/{proyecto_id}/elementos-diseno/{uid}"): Politica(REVISAR_AUTORIZAR, _P),
+    ("POST", "/api/suite/ia/clave"): Politica(admin=True),
+    # Lectura asistida con Gemini IA (plano/asistido/rutas.py)
+    ("GET", "/api/asistido/estado"): Politica(),
+    ("GET", "/api/proyectos/{proyecto_id}/asistido/hojas"): Politica(CONSULTAR, _P),
+    ("POST", "/api/proyectos/{proyecto_id}/asistido/extraer-ia"): Politica(PREPARAR, _P),
+    ("POST", "/api/proyectos/{proyecto_id}/asistido/hojas/{pagina}/propuesta"): Politica(PREPARAR, _P),
+    ("GET", "/api/proyectos/{proyecto_id}/asistido/elementos"): Politica(CONSULTAR, _P),
+    ("POST", "/api/proyectos/{proyecto_id}/asistido/confirmar-lote"): Politica(REVISAR_AUTORIZAR, _P),
 }
 
 
