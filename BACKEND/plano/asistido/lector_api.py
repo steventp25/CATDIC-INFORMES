@@ -21,8 +21,13 @@ from plano.asistido import preparar as pr
 PROVEEDOR = "google"
 ENV_API_KEY = "GEMINI_API_KEY"
 ENV_MODELO = "CATDIC_IA_MODELO"
-MODELO_DEFECTO = "gemini-2.5-flash"
-MODELOS_DISPONIBLES = ("gemini-2.5-flash", "gemini-2.5-pro")
+MODELO_DEFECTO = "gemini-3.5-flash"
+MODELOS_DISPONIBLES = (
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.1-pro-preview",
+)
 SKILL_DEFECTO = "extraer-plano@1"
 MAX_PAGINAS_LOTE = 10
 TIMEOUT_SEGUNDOS = 180.0

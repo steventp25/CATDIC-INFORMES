@@ -77,11 +77,12 @@
         enviandoDuda: false,
 
         // Gemini IA (Extracción asistida de planos)
-        iaEstado: { configurada: false, modelo: 'gemini-2.5-flash', modelos_disponibles: ['gemini-2.5-flash', 'gemini-2.5-pro'] },
+        iaEstado: { configurada: false, modelo: 'gemini-3.5-flash', modelos_disponibles: ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.1-pro-preview'] },
         iaClaveInput: '',
+        iaEditandoClave: false,
         iaHojas: [],
         iaPaginasSel: [],
-        iaModeloSel: 'gemini-2.5-flash',
+        iaModeloSel: 'gemini-3.5-flash',
         iaElementos: [],
         iaProcesando: false,
 
@@ -888,7 +889,11 @@
         if (!k) return;
         C.api.post('/api/suite/ia/clave', { clave: k }).then(function (r) {
           self.iaClaveInput = '';
-          if (r && r.estado) self.iaEstado = r.estado;
+          self.iaEditandoClave = false;
+          if (r && r.estado) {
+            self.iaEstado = r.estado;
+            if (r.estado.modelo) self.iaModeloSel = r.estado.modelo;
+          }
           self.toast('Clave Gemini guardada solo en tu perfil local (~/.gemini/config/)');
         }, function (err) { self.toast(err.mensaje); });
       },
@@ -912,7 +917,11 @@
           modelo: this.iaModeloSel
         }, { tiempo: 185000 }).then(function (r) {
           self.iaProcesando = false;
-          self.toast('Extracción IA completada (' + ((r && r.hojas_ok) || self.iaPaginasSel.length) + ' hoja/s). Revisa y confirma el lote.');
+          var res = (r && r.resumen) || {};
+          var imp = res.importadas != null ? res.importadas : self.iaPaginasSel.length;
+          var nuevos = res.nuevos != null ? res.nuevos : 0;
+          var rech = res.rechazadas != null ? res.rechazadas : 0;
+          self.toast('Gemini IA listo: ' + imp + ' hoja(s) importada(s), ' + nuevos + ' elemento(s) nuevo(s)' + (rech ? (' · ' + rech + ' rechazada(s)') : '') + '.');
           self.cargarEstadoIA(self.obraActual.id);
         }, function (err) {
           self.iaProcesando = false;
@@ -2216,14 +2225,19 @@
                   <!-- EXTRACCIÓN CON GEMINI IA PARA GENERACIÓN DE INFORMES -->
                   <div class="row-between">
                     <span class="ct-display" style="font-size:15px">Extracción con Gemini IA</span>
-                    <span class="pill ct-mono" :class="iaEstado.configurada ? 'pill-ok' : 'pill-warn'">
-                      {{ iaEstado.configurada ? ('Conectada · ' + iaEstado.modelo) : 'Sin clave API local' }}
-                    </span>
+                    <div class="row" style="gap:6px">
+                      <span class="pill ct-mono" :class="iaEstado.configurada ? 'pill-ok' : 'pill-warn'">
+                        {{ iaEstado.configurada ? ('Conectada · ' + iaEstado.modelo) : 'Sin clave API local' }}
+                      </span>
+                      <button v-if="iaEstado.configurada" class="btn btn-sm btn-subtle" @click="iaEditandoClave = !iaEditandoClave">
+                        {{ iaEditandoClave ? 'Cancelar' : 'Cambiar clave' }}
+                      </button>
+                    </div>
                   </div>
-                  <div v-if="!iaEstado.configurada" class="card-subtle stack-sm" style="font-size:12px">
+                  <div v-if="!iaEstado.configurada || iaEditandoClave" class="card-subtle stack-sm" style="font-size:12px">
                     <div>Pega tu <strong>Google Gemini API Key</strong> (se guarda solo en <code>C:\\Users\\Steve\\.gemini\\config\\gemini_api_key.txt</code>, nunca en git ni Drive):</div>
                     <div class="row">
-                      <input type="password" v-model="iaClaveInput" class="input ct-mono" style="flex:1" placeholder="AIza..." />
+                      <input type="password" v-model="iaClaveInput" class="input ct-mono" style="flex:1" placeholder="AIza... o AQ...." />
                       <button class="btn btn-yellow btn-sm" @click="guardarClaveGemini">Guardar clave local</button>
                     </div>
                   </div>
@@ -2236,7 +2250,7 @@
                     </div>
                     <div class="row">
                       <select v-model="iaModeloSel" class="input ct-mono" style="width:auto">
-                        <option v-for="m in (iaEstado.modelos_disponibles || ['gemini-2.5-flash'])" :key="m" :value="m">{{ m }}</option>
+                        <option v-for="m in (iaEstado.modelos_disponibles || ['gemini-3.5-flash'])" :key="m" :value="m">{{ m }}</option>
                       </select>
                       <button class="btn btn-yellow" :disabled="iaProcesando || !iaEstado.configurada || !iaPaginasSel.length" @click="ejecutarExtraccionGemini">
                         {{ iaProcesando ? 'Leyendo con Gemini...' : 'Extraer hojas con Gemini IA' }}
