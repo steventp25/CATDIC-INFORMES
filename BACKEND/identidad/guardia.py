@@ -178,6 +178,8 @@ POLITICAS = {
     ("GET", "/api/suite/visitas/{visita_id}/archivo"): Politica(CONSULTAR, _visita),
     ("PATCH", "/api/suite/visitas/{visita_id}/elementos/{uid}"): Politica(PREPARAR, _visita),
     ("PATCH", "/api/suite/proyectos/{proyecto_id}/elementos-diseno/{uid}"): Politica(REVISAR_AUTORIZAR, _P),
+    ("POST", "/api/suite/proyectos/{proyecto_id}/elementos-diseno/manual"): Politica(PREPARAR, _P),
+    ("DELETE", "/api/suite/proyectos/{proyecto_id}/elementos-diseno/{uid}"): Politica(REVISAR_AUTORIZAR, _P),
     ("POST", "/api/suite/ia/clave"): Politica(admin=True),
     # Lectura asistida con Gemini IA (plano/asistido/rutas.py)
     ("GET", "/api/asistido/estado"): Politica(),

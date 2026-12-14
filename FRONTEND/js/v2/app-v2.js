@@ -76,15 +76,32 @@
         respuestaStpSel: '',
         enviandoDuda: false,
 
-        // Gemini IA (Extracción asistida de planos)
-        iaEstado: { configurada: false, modelo: 'gemini-3.5-flash', modelos_disponibles: ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3-flash-preview', 'gemini-3.1-pro-preview'] },
+        // Gemini IA + Carga manual / Prompt JSON de Diseño
+        iaEstado: { configurada: false, modelo: 'gemini-3.5-flash-lite', modelos_disponibles: ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3-flash-preview', 'gemini-3.1-pro-preview'] },
         iaClaveInput: '',
         iaEditandoClave: false,
         iaHojas: [],
         iaPaginasSel: [],
-        iaModeloSel: 'gemini-3.5-flash',
+        iaModeloSel: 'gemini-3.5-flash-lite',
         iaElementos: [],
         iaProcesando: false,
+        disenoModo: 'prompt', // 'prompt' | 'manual' | 'gemini'
+        disenoPromptTipo: 'TODO',
+        disenoJsonInput: '',
+        disenoExcelInput: '',
+        disenoFiltro: '',
+        disenoGuardando: false,
+        disenoManualForm: {
+          id_elemento: '',
+          tipo_elemento: 'COLUMNA',
+          nivel_rango: '',
+          ejes: '',
+          b_m: '',
+          h_m: '',
+          fc: '',
+          acero_longitudinal: '',
+          estribos: ''
+        },
 
         // Modal Bitácora CATDIC-CAMPO (.catdic-visita.json) con previsualización
         modalBitacora: false,
@@ -936,6 +953,208 @@
           self.toast('Lote IA confirmado (' + ((r && r.confirmados) || 0) + ' elementos listos para STP-MIVED)');
           self.cargarDetalleObra(self.obraActual.id);
         }, function (err) { self.toast(err.mensaje); });
+      },
+
+      /* -------- Prompt establecido + Pegar JSON + Carga Manual / Excel -------- */
+      generarPromptDiseno: function () {
+        var obra = (this.obraActual && this.obraActual.nombre) || 'OBRA CATDIC';
+        var enfoque = this.disenoPromptTipo || 'TODO';
+        var instruccionTipo = enfoque === 'TODO'
+          ? 'todos los elementos estructurales visibles (COLUMNA, MURO H.A., VIGA, LOSA, ZAPATA)'
+          : ('todos los elementos de tipo ' + enfoque);
+        return [
+          'Actúa como ingeniero estructural asistente de CATDIC. Lee las tablas y detalles estructurales adjuntos del proyecto "' + obra + '" y extrae ' + instruccionTipo + '.',
+          '',
+          'REGLAS ESTRICTAS (Regla de Oro CATDIC):',
+          '1. NUNCA inventes, estimes ni interpoles valores. Si un dato no aparece legible en el plano, omite esa clave o escribe "pendiente de verificar".',
+          '2. Dimensiones geométricas (b_m, h_m, espesor_m, H) SIEMPRE en metros (ej. 0.40, no 40 cm).',
+          '3. Resistencia del hormigón (fc) en kg/cm2 (ej. "350 kg/cm2" o "280 kg/cm2").',
+          '4. Acero exactamente como figura en plano (ej. "8 Ø 3/4\\"", "Ø 3/8\\" @ 0.10/0.20", "Ø 1/2\\" @ 0.15 A/C").',
+          '5. Responde ÚNICAMENTE con un bloque JSON válido (sin texto antes ni después) con este formato exacto:',
+          '',
+          '{',
+          '  "elementos": [',
+          '    {',
+          '      "id_elemento": "C-1",',
+          '      "tipo_elemento": "COLUMNA",',
+          '      "nivel_rango": "S-1 @ E-3",',
+          '      "ejes": "A-1",',
+          '      "hoja": "E-04",',
+          '      "datos_diseno": {',
+          '        "b_m": 0.40,',
+          '        "h_m": 0.60,',
+          '        "fc": "350 kg/cm2",',
+          '        "acero_longitudinal": "8 Ø 3/4\\"",',
+          '        "estribos": "Ø 3/8\\" @ 0.10 / 0.20"',
+          '      }',
+          '    },',
+          '    {',
+          '      "id_elemento": "MH-1",',
+          '      "tipo_elemento": "MURO H.A.",',
+          '      "nivel_rango": "S-4 @ E-1",',
+          '      "ejes": "Eje 3",',
+          '      "hoja": "E-16",',
+          '      "datos_diseno": {',
+          '        "espesor_m": 0.25,',
+          '        "fc": "350 kg/cm2",',
+          '        "acero_vertical": "Ø 1/2\\" @ 0.15 A/C",',
+          '        "acero_horizontal": "Ø 3/8\\" @ 0.15 A/C"',
+          '      }',
+          '    }',
+          '  ]',
+          '}'
+        ].join('\n');
+      },
+
+      copiarPromptDiseno: function () {
+        var self = this;
+        var txt = this.generarPromptDiseno();
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(function () {
+            self.toast('Prompt CATDIC copiado — pégalo con tu PDF en Claude, Gemini o ChatGPT');
+          }, function () {
+            window.prompt('Copia este prompt CATDIC:', txt);
+          });
+        } else {
+          window.prompt('Copia este prompt CATDIC:', txt);
+        }
+      },
+
+      importarDisenoDesdeJson: function () {
+        var self = this;
+        if (!this.obraActual) return;
+        var crudo = (this.disenoJsonInput || '').trim();
+        if (!crudo) { this.toast('Pega primero la respuesta JSON de la IA'); return; }
+        crudo = crudo.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/, '').trim();
+        var parsed;
+        try {
+          parsed = JSON.parse(crudo);
+        } catch (e) {
+          this.toast('JSON inválido: ' + e.message);
+          return;
+        }
+        this.disenoGuardando = true;
+        C.api.post('/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) + '/elementos-diseno/manual', {
+          origen: 'PROMPT_JSON',
+          archivo_origen: 'PROMPT_JSON:carga-usuario',
+          propuesta_json: parsed
+        }).then(function (r) {
+          self.disenoGuardando = false;
+          self.disenoJsonInput = '';
+          self.toast('Tabla llenada: ' + (r.insertados || 0) + ' nuevo(s), ' + (r.actualizados || 0) + ' actualizado(s)');
+          self.cargarDetalleObra(self.obraActual.id);
+        }, function (err) {
+          self.disenoGuardando = false;
+          self.toast(err.mensaje);
+        });
+      },
+
+      agregarDisenoManual: function () {
+        var self = this;
+        if (!this.obraActual) return;
+        var f = this.disenoManualForm;
+        if (!(f.id_elemento || '').trim()) { this.toast('Indica el ID del elemento (ej. C-1, MH-1, V-101)'); return; }
+        var datos = {};
+        if (String(f.b_m || '').trim()) datos.b_m = f.b_m;
+        if (String(f.h_m || '').trim()) datos.h_m = f.h_m;
+        if (String(f.fc || '').trim()) datos.fc = f.fc;
+        if (String(f.acero_longitudinal || '').trim()) datos.acero_longitudinal = f.acero_longitudinal;
+        if (String(f.estribos || '').trim()) datos.estribos = f.estribos;
+        this.disenoGuardando = true;
+        C.api.post('/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) + '/elementos-diseno/manual', {
+          origen: 'MANUAL',
+          archivo_origen: 'MANUAL:formulario',
+          elementos: [{
+            id_elemento: f.id_elemento.trim(),
+            tipo_elemento: f.tipo_elemento || 'COLUMNA',
+            nivel_rango: (f.nivel_rango || '').trim() || 'pendiente de verificar',
+            ejes: (f.ejes || '').trim() || '—',
+            hoja_plano_origen: 'Manual',
+            datos_diseno: datos
+          }]
+        }).then(function (r) {
+          self.disenoGuardando = false;
+          self.disenoManualForm.id_elemento = '';
+          self.disenoManualForm.ejes = '';
+          self.toast('Elemento guardado en catálogo de diseño (' + (r.insertados ? 'nuevo' : 'actualizado') + ')');
+          self.cargarDetalleObra(self.obraActual.id);
+        }, function (err) {
+          self.disenoGuardando = false;
+          self.toast(err.mensaje);
+        });
+      },
+
+      importarDisenoDesdeExcel: function () {
+        var self = this;
+        if (!this.obraActual) return;
+        var txt = (this.disenoExcelInput || '').trim();
+        if (!txt) { this.toast('Pega filas copiadas de Excel (separadas por Tab o punto y coma)'); return; }
+        var lineas = txt.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
+        var items = [];
+        lineas.forEach(function (l, idx) {
+          var sep = l.indexOf('\t') >= 0 ? '\t' : (l.indexOf(';') >= 0 ? ';' : ',');
+          var c = l.split(sep).map(function (s) { return s.trim(); });
+          if (idx === 0 && /^(id|elemento|id_elemento)$/i.test(c[0] || '')) return;
+          if (!c[0]) return;
+          var datos = {};
+          if (c[4]) datos.b_m = c[4];
+          if (c[5]) datos.h_m = c[5];
+          if (c[6]) datos.fc = c[6];
+          if (c[7]) datos.acero_longitudinal = c[7];
+          if (c[8]) datos.estribos = c[8];
+          items.push({
+            id_elemento: c[0],
+            tipo_elemento: (c[1] || 'COLUMNA').toUpperCase(),
+            nivel_rango: c[2] || 'pendiente de verificar',
+            ejes: c[3] || '—',
+            hoja_plano_origen: 'Excel',
+            datos_diseno: datos
+          });
+        });
+        if (!items.length) { this.toast('No se encontraron filas válidas en el texto pegado'); return; }
+        this.disenoGuardando = true;
+        C.api.post('/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) + '/elementos-diseno/manual', {
+          origen: 'EXCEL',
+          archivo_origen: 'EXCEL:pegado-directo',
+          elementos: items
+        }).then(function (r) {
+          self.disenoGuardando = false;
+          self.disenoExcelInput = '';
+          self.toast('Excel cargado: ' + (r.insertados || 0) + ' nuevo(s), ' + (r.actualizados || 0) + ' actualizado(s)');
+          self.cargarDetalleObra(self.obraActual.id);
+        }, function (err) {
+          self.disenoGuardando = false;
+          self.toast(err.mensaje);
+        });
+      },
+
+      eliminarElementoDisenoConfig: function (uid) {
+        var self = this;
+        if (!this.obraActual || !uid) return;
+        C.api.del('/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) + '/elementos-diseno/' + encodeURIComponent(uid)).then(function () {
+          self.toast('Elemento eliminado del catálogo de diseño');
+          self.cargarDetalleObra(self.obraActual.id);
+        }, function (err) { self.toast(err.mensaje); });
+      },
+
+      elementosDisenoFiltrados: function () {
+        var q = (this.disenoFiltro || '').trim().toLowerCase();
+        var lista = this.elementosObra || [];
+        if (!q) return lista.slice(0, 25);
+        return lista.filter(function (e) {
+          return (e.id_elemento || '').toLowerCase().indexOf(q) >= 0 ||
+            (e.tipo_elemento || '').toLowerCase().indexOf(q) >= 0 ||
+            (e.nivel_rango || '').toLowerCase().indexOf(q) >= 0 ||
+            (e.ejes || '').toLowerCase().indexOf(q) >= 0;
+        }).slice(0, 40);
+      },
+
+      resumenDatosDiseno: function (el) {
+        var d = (el && el.datos_diseno) || {};
+        if (typeof d === 'string') { try { d = JSON.parse(d); } catch (_) { d = {}; } }
+        var keys = Object.keys(d).filter(function (k) { return d[k] !== null && d[k] !== '' && d[k] !== 'pendiente de verificar'; });
+        if (!keys.length) return 'Sin medidas confirmadas';
+        return keys.slice(0, 4).map(function (k) { return k + ': ' + d[k]; }).join(' · ');
       },
 
       /* -------- Visor GPR Proceq -------- */
@@ -2205,9 +2424,12 @@
                     <span class="ct-display" style="font-size:16px">Planos Estructurales</span>
                     <span class="pill ct-mono">{{ planosObra.length }} versión(es) · {{ elementosCount !== null ? elementosCount + ' elem.' : '—' }}</span>
                   </div>
-                  <div v-for="pl in planosObra.slice(0, 2)" :key="pl.id" class="card-subtle">
-                    <div style="font-weight:600">{{ pl.etiqueta_revision || 'Plano vigente' }}</div>
-                    <div class="ct-mono muted" style="font-size:11.5px">{{ fmtFecha(pl.fecha_plano) }} · {{ pl.notas || 'Certificado' }}</div>
+                  <div v-for="pl in planosObra.slice(0, 2)" :key="pl.id" class="card-subtle row-between">
+                    <div>
+                      <div style="font-weight:600">Rev. {{ pl.revision || 1 }}{{ pl.etiqueta_revision ? (' · ' + pl.etiqueta_revision) : '' }} — {{ pl.vectorial_archivo || 'PDF estructural' }}</div>
+                      <div class="ct-mono muted" style="font-size:11.5px">{{ pl.vectorial_paginas || '—' }} págs.{{ pl.fecha_plano ? (' · ' + fmtFecha(pl.fecha_plano)) : '' }}</div>
+                    </div>
+                    <span class="pill ct-mono" :class="pl.estado === 'vigente' ? 'pill-ok' : ''">{{ pl.estado || 'vigente' }}</span>
                   </div>
                   <div class="divider"></div>
                   <div class="grid-2">
@@ -2222,40 +2444,125 @@
                   </div>
 
                   <div class="divider"></div>
-                  <!-- EXTRACCIÓN CON GEMINI IA PARA GENERACIÓN DE INFORMES -->
+                  <!-- LLENADO DE TABLAS DE DISEÑO (3 MODOS: PROMPT+JSON, MANUAL/EXCEL, GEMINI API) -->
                   <div class="row-between">
-                    <span class="ct-display" style="font-size:15px">Extracción con Gemini IA</span>
-                    <div class="row" style="gap:6px">
-                      <span class="pill ct-mono" :class="iaEstado.configurada ? 'pill-ok' : 'pill-warn'">
-                        {{ iaEstado.configurada ? ('Conectada · ' + iaEstado.modelo) : 'Sin clave API local' }}
-                      </span>
-                      <button v-if="iaEstado.configurada" class="btn btn-sm btn-subtle" @click="iaEditandoClave = !iaEditandoClave">
-                        {{ iaEditandoClave ? 'Cancelar' : 'Cambiar clave' }}
-                      </button>
+                    <span class="ct-display" style="font-size:15px">Llenar Tablas de Diseño</span>
+                    <div class="row" style="gap:4px">
+                      <button class="btn btn-sm" :class="disenoModo === 'prompt' ? 'btn-yellow' : 'btn-subtle'" @click="disenoModo = 'prompt'">Prompt + JSON</button>
+                      <button class="btn btn-sm" :class="disenoModo === 'manual' ? 'btn-yellow' : 'btn-subtle'" @click="disenoModo = 'manual'">A mano / Excel</button>
+                      <button class="btn btn-sm" :class="disenoModo === 'gemini' ? 'btn-yellow' : 'btn-subtle'" @click="disenoModo = 'gemini'">Gemini API</button>
                     </div>
                   </div>
-                  <div v-if="!iaEstado.configurada || iaEditandoClave" class="card-subtle stack-sm" style="font-size:12px">
-                    <div>Pega tu <strong>Google Gemini API Key</strong> (se guarda solo en <code>C:\\Users\\Steve\\.gemini\\config\\gemini_api_key.txt</code>, nunca en git ni Drive):</div>
+
+                  <!-- MODO 1: PROMPT YA ESTABLECIDO + PEGAR JSON ($0, sin esperas) -->
+                  <div v-if="disenoModo === 'prompt'" class="card-subtle stack-sm" style="font-size:12px">
+                    <div class="muted">1. Copia el prompt establecido y pégalo con tu PDF en Claude, Gemini o ChatGPT. 2. Pega el JSON resultante abajo:</div>
                     <div class="row">
-                      <input type="password" v-model="iaClaveInput" class="input ct-mono" style="flex:1" placeholder="AIza... o AQ...." />
-                      <button class="btn btn-yellow btn-sm" @click="guardarClaveGemini">Guardar clave local</button>
-                    </div>
-                  </div>
-                  <div v-if="iaHojas.length" class="stack-sm" style="font-size:12px">
-                    <div class="muted">Selecciona las hojas de cuadros/tablas (máx. 10) para leer con Gemini IA:</div>
-                    <div class="row">
-                      <button v-for="h in iaHojas" :key="h.pagina" class="btn btn-sm ct-mono" :class="{ 'btn-yellow': iaPaginasSel.indexOf(h.pagina) >= 0 }" @click="toggleHojaIA(h.pagina)">
-                        p{{ h.pagina }}{{ h.elementos_ia ? (' (' + h.elementos_ia + ')') : '' }}
-                      </button>
-                    </div>
-                    <div class="row">
-                      <select v-model="iaModeloSel" class="input ct-mono" style="width:auto">
-                        <option v-for="m in (iaEstado.modelos_disponibles || ['gemini-3.5-flash'])" :key="m" :value="m">{{ m }}</option>
+                      <select v-model="disenoPromptTipo" class="input" style="width:auto">
+                        <option value="TODO">Todo el plano (Columnas, Muros, Vigas, Losas, Zapatas)</option>
+                        <option value="COLUMNA">Solo Columnas</option>
+                        <option value="MURO H.A.">Solo Muros H.A.</option>
+                        <option value="VIGA">Solo Vigas</option>
+                        <option value="LOSA">Solo Losas</option>
+                        <option value="ZAPATA">Solo Zapatas</option>
                       </select>
-                      <button class="btn btn-yellow" :disabled="iaProcesando || !iaEstado.configurada || !iaPaginasSel.length" @click="ejecutarExtraccionGemini">
-                        {{ iaProcesando ? 'Leyendo con Gemini...' : 'Extraer hojas con Gemini IA' }}
+                      <button class="btn btn-yellow btn-sm" @click="copiarPromptDiseno">Copiar Prompt CATDIC</button>
+                    </div>
+                    <textarea v-model="disenoJsonInput" class="input ct-mono" rows="5" placeholder='Pega aquí el JSON devuelto por tu IA (ej. {"elementos": [{"id_elemento": "C-1", "tipo_elemento": "COLUMNA", ...}]})'></textarea>
+                    <div class="row-between">
+                      <span class="muted">Se guarda confirmado al instante para cruzar con campo y generar STP-MIVED.</span>
+                      <button class="btn btn-yellow btn-sm" :disabled="disenoGuardando || !disenoJsonInput.trim()" @click="importarDisenoDesdeJson">
+                        {{ disenoGuardando ? 'Guardando...' : 'Llenar tabla desde JSON' }}
                       </button>
-                      <button v-if="iaElementos.length" class="btn btn-subtle" @click="confirmarLoteIA">Confirmar lote IA ({{ iaElementos.length }})</button>
+                    </div>
+                  </div>
+
+                  <!-- MODO 2: ENTRADA A MANO O PEGAR DESDE EXCEL -->
+                  <div v-if="disenoModo === 'manual'" class="card-subtle stack-sm" style="font-size:12px">
+                    <div style="font-weight:600">Agregar elemento a mano</div>
+                    <div class="grid-3">
+                      <input v-model="disenoManualForm.id_elemento" class="input ct-mono" placeholder="ID (ej. C-1, MH-1)" />
+                      <select v-model="disenoManualForm.tipo_elemento" class="input">
+                        <option value="COLUMNA">COLUMNA</option>
+                        <option value="MURO H.A.">MURO H.A.</option>
+                        <option value="VIGA">VIGA</option>
+                        <option value="LOSA">LOSA</option>
+                        <option value="ZAPATA">ZAPATA</option>
+                      </select>
+                      <input v-model="disenoManualForm.nivel_rango" class="input" placeholder="Nivel (ej. S-1 @ E-3)" />
+                      <input v-model="disenoManualForm.ejes" class="input" placeholder="Ejes (ej. A-1)" />
+                      <input v-model="disenoManualForm.b_m" class="input ct-mono" placeholder="b / esp. (m) ej. 0.40" />
+                      <input v-model="disenoManualForm.h_m" class="input ct-mono" placeholder="h (m) ej. 0.60" />
+                      <input v-model="disenoManualForm.fc" class="input ct-mono" placeholder="f'c ej. 350 kg/cm2" />
+                      <input v-model="disenoManualForm.acero_longitudinal" class="input" placeholder='Acero ej. 8 Ø 3/4"' />
+                      <input v-model="disenoManualForm.estribos" class="input" placeholder='Estribos ej. Ø 3/8" @ 0.10' />
+                    </div>
+                    <div class="row-between">
+                      <span class="muted">O pega varias filas directo desde Excel (Tab / ; / ,):</span>
+                      <button class="btn btn-yellow btn-sm" :disabled="disenoGuardando" @click="agregarDisenoManual">+ Agregar elemento</button>
+                    </div>
+                    <textarea v-model="disenoExcelInput" class="input ct-mono" rows="3" placeholder="ID&#9;Tipo&#9;Nivel&#9;Ejes&#9;b(m)&#9;h(m)&#9;f'c&#9;Acero&#9;Estribos"></textarea>
+                    <div class="row" style="justify-content:flex-end">
+                      <button class="btn btn-subtle btn-sm" :disabled="disenoGuardando || !disenoExcelInput.trim()" @click="importarDisenoDesdeExcel">Importar filas de Excel</button>
+                    </div>
+                  </div>
+
+                  <!-- MODO 3: GEMINI API DIRECTO -->
+                  <div v-if="disenoModo === 'gemini'" class="stack-sm">
+                    <div class="row-between">
+                      <span class="muted" style="font-size:12px">Lectura automática vía API de Google AI Studio</span>
+                      <div class="row" style="gap:6px">
+                        <span class="pill ct-mono" :class="iaEstado.configurada ? 'pill-ok' : 'pill-warn'">
+                          {{ iaEstado.configurada ? ('Conectada · ' + iaEstado.modelo) : 'Sin clave API local' }}
+                        </span>
+                        <button v-if="iaEstado.configurada" class="btn btn-sm btn-subtle" @click="iaEditandoClave = !iaEditandoClave">
+                          {{ iaEditandoClave ? 'Cancelar' : 'Cambiar clave' }}
+                        </button>
+                      </div>
+                    </div>
+                    <div v-if="!iaEstado.configurada || iaEditandoClave" class="card-subtle stack-sm" style="font-size:12px">
+                      <div>Pega tu <strong>Google Gemini API Key</strong> (se guarda solo en <code>C:\\Users\\Steve\\.gemini\\config\\gemini_api_key.txt</code>, nunca en git ni Drive):</div>
+                      <div class="row">
+                        <input type="password" v-model="iaClaveInput" class="input ct-mono" style="flex:1" placeholder="AIza... o AQ...." />
+                        <button class="btn btn-yellow btn-sm" @click="guardarClaveGemini">Guardar clave local</button>
+                      </div>
+                    </div>
+                    <div v-if="iaHojas.length" class="stack-sm" style="font-size:12px">
+                      <div class="muted">Selecciona las hojas de cuadros/tablas (máx. 10) para leer con Gemini API (recomendado: <code>gemini-3.5-flash-lite</code>):</div>
+                      <div class="row">
+                        <button v-for="h in iaHojas" :key="h.pagina" class="btn btn-sm ct-mono" :class="{ 'btn-yellow': iaPaginasSel.indexOf(h.pagina) >= 0 }" @click="toggleHojaIA(h.pagina)">
+                          p{{ h.pagina }}{{ h.elementos_ia ? (' (' + h.elementos_ia + ')') : '' }}
+                        </button>
+                      </div>
+                      <div class="row">
+                        <select v-model="iaModeloSel" class="input ct-mono" style="width:auto">
+                          <option v-for="m in (iaEstado.modelos_disponibles || ['gemini-3.5-flash-lite'])" :key="m" :value="m">{{ m }}</option>
+                        </select>
+                        <button class="btn btn-yellow" :disabled="iaProcesando || !iaEstado.configurada || !iaPaginasSel.length" @click="ejecutarExtraccionGemini">
+                          {{ iaProcesando ? 'Leyendo con Gemini...' : 'Extraer hojas con Gemini IA' }}
+                        </button>
+                        <button v-if="iaElementos.length" class="btn btn-subtle" @click="confirmarLoteIA">Confirmar lote IA ({{ iaElementos.length }})</button>
+                      </div>
+                    </div>
+                    <div v-else class="muted" style="font-size:12px">Sube un PDF vectorial arriba para habilitar la selección de hojas (o usa «Prompt + JSON» / «A mano» sin subir PDF).</div>
+                  </div>
+
+                  <!-- CATÁLOGO ACTUAL DE ELEMENTOS DE DISEÑO -->
+                  <div v-if="elementosObra && elementosObra.length" class="stack-sm" style="margin-top:6px">
+                    <div class="row-between">
+                      <span class="muted" style="font-size:12px">Catálogo de diseño cargado ({{ elementosObra.length }})</span>
+                      <input v-model="disenoFiltro" class="input" style="max-width:190px;padding:4px 8px;font-size:12px" placeholder="Filtrar ID, tipo o nivel..." />
+                    </div>
+                    <div style="max-height:200px;overflow-y:auto;display:flex;flex-direction:column;gap:4px">
+                      <div v-for="el in elementosDisenoFiltrados()" :key="el.uid" class="card-subtle row-between" style="padding:6px 8px;font-size:11.5px">
+                        <div>
+                          <strong class="ct-mono">{{ el.id_elemento }}</strong>
+                          <span class="pill ct-mono" style="margin:0 4px">{{ el.tipo_elemento }}</span>
+                          <span class="muted">{{ el.nivel_rango }} · {{ el.ejes }}</span>
+                          <div class="muted ct-mono" style="font-size:11px">{{ resumenDatosDiseno(el) }}</div>
+                        </div>
+                        <button class="btn btn-sm btn-subtle" title="Eliminar fila" @click="eliminarElementoDisenoConfig(el.uid)">✕</button>
+                      </div>
                     </div>
                   </div>
                 </section>

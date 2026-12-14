@@ -21,16 +21,16 @@ from plano.asistido import preparar as pr
 PROVEEDOR = "google"
 ENV_API_KEY = "GEMINI_API_KEY"
 ENV_MODELO = "CATDIC_IA_MODELO"
-MODELO_DEFECTO = "gemini-3.5-flash"
+MODELO_DEFECTO = "gemini-3.5-flash-lite"
 MODELOS_DISPONIBLES = (
-    "gemini-3.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
     "gemini-3-flash-preview",
     "gemini-3.1-pro-preview",
 )
 SKILL_DEFECTO = "extraer-plano@1"
 MAX_PAGINAS_LOTE = 10
-TIMEOUT_SEGUNDOS = 180.0
+TIMEOUT_SEGUNDOS = 95.0
 GEMINI_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
 
 _RE_FENCE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
@@ -168,13 +168,27 @@ def _llamar_gemini(modelo: str, partes: List[Dict], api_key: str) -> Dict:
         "Content-Type": "application/json",
         "x-goog-api-key": api_key,
     }
-    try:
-        resp = httpx.post(url, headers=headers, json=payload, timeout=TIMEOUT_SEGUNDOS)
-    except httpx.TimeoutException as e:
-        raise ErrorApiIA(f"Tiempo de espera agotado al consultar Gemini ({modelo}).", 502) from e
-    except httpx.HTTPError as e:
-        msg = str(e).replace(api_key, "***") if api_key else str(e)
-        raise ErrorApiIA(f"Error de red al consultar Gemini ({modelo}): {msg}", 502) from e
+    resp = None
+    ultimo_err = None
+    for intento in range(2):
+        try:
+            resp = httpx.post(url, headers=headers, json=payload, timeout=TIMEOUT_SEGUNDOS)
+            if resp.status_code == 503 and intento == 0:
+                continue
+            break
+        except httpx.TimeoutException as e:
+            ultimo_err = e
+            if intento == 0:
+                continue
+            raise ErrorApiIA(
+                f"Tiempo de espera agotado al consultar Gemini ({modelo}). Prueba con gemini-3.5-flash-lite o usa 'Prompt + Pegar JSON'.",
+                502,
+            ) from e
+        except httpx.HTTPError as e:
+            msg = str(e).replace(api_key, "***") if api_key else str(e)
+            raise ErrorApiIA(f"Error de red al consultar Gemini ({modelo}): {msg}", 502) from e
+    if resp is None:
+        raise ErrorApiIA(f"Sin respuesta de Gemini ({modelo}).", 502) from ultimo_err
     if resp.status_code >= 400:
         detalle = _detalle_error_http(resp).replace(api_key, "***") if api_key else _detalle_error_http(resp)
         raise ErrorApiIA(f"Gemini devolvió HTTP {resp.status_code} ({modelo}): {detalle}", 502)

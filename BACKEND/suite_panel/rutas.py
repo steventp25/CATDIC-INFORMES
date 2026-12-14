@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -652,6 +653,213 @@ def editar_elemento_diseno(proyecto_id: str, uid: str, cuerpo: ElementoDisenoUpd
                 "EDITAR_ELEMENTO_DISENO",
                 uid,
                 json.dumps({"proyecto_id": proyecto_id, "campos": sorted(cambios_col.keys())}, ensure_ascii=False),
+            ),
+        )
+        conn.commit()
+        return {"status": "ok", "uid": uid}
+    finally:
+        conn.close()
+
+
+class ElementoDisenoManualItem(BaseModel):
+    id_elemento: str = Field(..., min_length=1)
+    tipo_elemento: str = "COLUMNA"
+    nivel_rango: str = "pendiente de verificar"
+    ejes: str = "—"
+    hoja_plano_origen: str = "Manual"
+    datos_diseno: Dict[str, Any] = Field(default_factory=dict)
+
+
+class CargaDisenoManualPayload(BaseModel):
+    origen: str = "MANUAL"  # MANUAL | EXCEL | PROMPT_JSON
+    archivo_origen: str = ""
+    elementos: List[ElementoDisenoManualItem] = Field(default_factory=list)
+    propuesta_json: Optional[Any] = None
+
+
+def _extraer_items_desde_propuesta(raw: Any) -> List[ElementoDisenoManualItem]:
+    """Acepta tanto `propuesta.json` (extraer-plano@1) como un arreglo simple JSON de elementos."""
+    lista = []
+    if isinstance(raw, list):
+        lista = raw
+    elif isinstance(raw, dict):
+        if isinstance(raw.get("elementos"), list):
+            lista = raw["elementos"]
+        elif raw.get("id_elemento") or raw.get("id"):
+            lista = [raw]
+    out: List[ElementoDisenoManualItem] = []
+    for item in lista:
+        if not isinstance(item, dict):
+            continue
+        id_el = str(item.get("id_elemento") or item.get("id") or item.get("etiqueta") or "").strip()
+        if not id_el:
+            continue
+        tipo = str(item.get("tipo_elemento") or item.get("tipo") or "COLUMNA").strip().upper()
+        nivel = str(item.get("nivel_rango") or item.get("nivel") or item.get("rango") or "pendiente de verificar").strip()
+        ejes = str(item.get("ejes") or "—").strip() or "—"
+        hoja = str(item.get("hoja_plano_origen") or item.get("hoja") or "Prompt JSON").strip()
+        datos: Dict[str, Any] = {}
+        # 1) Formato extraer-plano@1: campos: { clave: { valor: ..., ... } }
+        if isinstance(item.get("campos"), dict):
+            for k, v in item["campos"].items():
+                val = v.get("valor") if isinstance(v, dict) else v
+                if val is not None and str(val).strip() != "":
+                    datos[str(k)] = val
+        # 2) Formato datos_diseno directo
+        if isinstance(item.get("datos_diseno"), dict):
+            for k, v in item["datos_diseno"].items():
+                if v is not None and str(v).strip() != "":
+                    datos[str(k)] = v
+        # 3) Claves planas comunes (b_m, h_m, espesor_m, fc, acero_longitudinal, estribos, etc.)
+        reservadas = {"id_elemento", "id", "etiqueta", "tipo_elemento", "tipo", "nivel_rango", "nivel", "rango", "ejes", "hoja_plano_origen", "hoja", "campos", "datos_diseno", "dudas", "pendientes", "bbox"}
+        for k, v in item.items():
+            if k in reservadas or v is None or str(v).strip() == "":
+                continue
+            if not isinstance(v, (dict, list)):
+                datos[str(k)] = v
+        out.append(
+            ElementoDisenoManualItem(
+                id_elemento=id_el,
+                tipo_elemento=tipo,
+                nivel_rango=nivel,
+                ejes=ejes,
+                hoja_plano_origen=hoja,
+                datos_diseno=datos,
+            )
+        )
+    return out
+
+
+@router.post("/proyectos/{proyecto_id}/elementos-diseno/manual")
+def cargar_elementos_diseno_manual(proyecto_id: str, cuerpo: CargaDisenoManualPayload):
+    """Permite llenar la tabla elementos_diseno a mano, pegando desde Excel o pegando JSON de un prompt establecido."""
+    items = list(cuerpo.elementos)
+    if cuerpo.propuesta_json is not None:
+        items.extend(_extraer_items_desde_propuesta(cuerpo.propuesta_json))
+    if not items:
+        raise HTTPException(status_code=422, detail="No se detectaron elementos válidos para guardar.")
+    origen_tag = (cuerpo.origen or "MANUAL").strip().upper()
+    if origen_tag not in ("MANUAL", "EXCEL", "PROMPT_JSON"):
+        origen_tag = "MANUAL"
+    archivo_tag = (cuerpo.archivo_origen or f"{origen_tag}:carga-directa").strip()
+    conn = get_connection()
+    try:
+        if conn.execute("SELECT 1 FROM proyectos WHERE id = ?", (proyecto_id,)).fetchone() is None:
+            raise HTTPException(status_code=404, detail="Obra no encontrada.")
+        plano = conn.execute(
+            "SELECT id FROM planos WHERE proyecto_id = ? AND estado = 'vigente' ORDER BY revision DESC LIMIT 1",
+            (proyecto_id,),
+        ).fetchone()
+        plano_id = plano["id"] if plano else None
+        insertados = 0
+        actualizados = 0
+        ahora = datetime.now().isoformat()
+        for it in items:
+            id_el = it.id_elemento.strip()
+            tipo = (it.tipo_elemento or "COLUMNA").strip().upper()
+            nivel = (it.nivel_rango or "pendiente de verificar").strip()
+            ejes = (it.ejes or "—").strip() or "—"
+            datos_limpios = {
+                str(k): v for k, v in (it.datos_diseno or {}).items()
+                if v is not None and str(v).strip() != ""
+            }
+            estados = {k: "confirmado" for k in datos_limpios}
+            fuente = {"origen": origen_tag, "hoja": it.hoja_plano_origen, "por": usuario_auditoria(), "en": ahora}
+            prev = conn.execute(
+                """SELECT uid, datos_diseno_json, estado_campos_json FROM elementos_diseno
+                   WHERE proyecto_id = ? AND UPPER(id_elemento) = UPPER(?)
+                     AND UPPER(tipo_elemento) = UPPER(?) AND UPPER(nivel_rango) = UPPER(?)
+                   LIMIT 1""",
+                (proyecto_id, id_el, tipo, nivel),
+            ).fetchone()
+            if prev is not None:
+                d_prev = _parse_json_seguro(prev["datos_diseno_json"], {})
+                e_prev = _parse_json_seguro(prev["estado_campos_json"], {})
+                d_prev.update(datos_limpios)
+                e_prev.update(estados)
+                conn.execute(
+                    """UPDATE elementos_diseno
+                       SET ejes = ?, datos_diseno_json = ?, estado_campos_json = ?,
+                           hoja_plano_origen = ?, archivo_plano_origen = ?, fuente_json = ?,
+                           plano_id = COALESCE(?, plano_id), actualizado = CURRENT_TIMESTAMP
+                       WHERE uid = ?""",
+                    (
+                        ejes,
+                        json.dumps(d_prev, ensure_ascii=False),
+                        json.dumps(e_prev, ensure_ascii=False),
+                        it.hoja_plano_origen,
+                        archivo_tag,
+                        json.dumps(fuente, ensure_ascii=False),
+                        plano_id,
+                        prev["uid"],
+                    ),
+                )
+                actualizados += 1
+            else:
+                uid = f"ed-man-{uuid.uuid4().hex[:10]}"
+                conn.execute(
+                    """INSERT INTO elementos_diseno
+                       (uid, proyecto_id, id_elemento, tipo_elemento, nivel_rango, ejes,
+                        hoja_plano_origen, archivo_plano_origen, datos_diseno_json,
+                        estado_campos_json, recorte_planta_json, recorte_detalle_json,
+                        fuente_json, pendientes_json, plano_id, revisar_motivo)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '{}', ?, '[]', ?, '')""",
+                    (
+                        uid,
+                        proyecto_id,
+                        id_el,
+                        tipo,
+                        nivel,
+                        ejes,
+                        it.hoja_plano_origen,
+                        archivo_tag,
+                        json.dumps(datos_limpios, ensure_ascii=False),
+                        json.dumps(estados, ensure_ascii=False),
+                        json.dumps(fuente, ensure_ascii=False),
+                        plano_id,
+                    ),
+                )
+                insertados += 1
+        conn.execute(
+            """INSERT INTO auditoria (fecha_hora, usuario, modulo, accion, entidad_id, detalle_json)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                ahora,
+                usuario_auditoria(),
+                "PLANO_DISENO",
+                f"CARGA_{origen_tag}",
+                proyecto_id,
+                json.dumps({"insertados": insertados, "actualizados": actualizados, "total": len(items)}, ensure_ascii=False),
+            ),
+        )
+        conn.commit()
+        return {"status": "ok", "insertados": insertados, "actualizados": actualizados, "total": len(items)}
+    finally:
+        conn.close()
+
+
+@router.delete("/proyectos/{proyecto_id}/elementos-diseno/{uid}")
+def eliminar_elemento_diseno(proyecto_id: str, uid: str):
+    """Elimina una fila de elementos_diseno (ej. carga manual errónea) dejando rastro en auditoría."""
+    conn = get_connection()
+    try:
+        prev = conn.execute(
+            "SELECT id_elemento, tipo_elemento, nivel_rango FROM elementos_diseno WHERE uid = ? AND proyecto_id = ?",
+            (uid, proyecto_id),
+        ).fetchone()
+        if prev is None:
+            raise HTTPException(status_code=404, detail="Elemento de diseño no encontrado.")
+        conn.execute("DELETE FROM elementos_diseno WHERE uid = ? AND proyecto_id = ?", (uid, proyecto_id))
+        conn.execute(
+            """INSERT INTO auditoria (fecha_hora, usuario, modulo, accion, entidad_id, detalle_json)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                datetime.now().isoformat(),
+                usuario_auditoria(),
+                "PLANO_DISENO",
+                "ELIMINAR_ELEMENTO_DISENO",
+                uid,
+                json.dumps(dict(prev), ensure_ascii=False),
             ),
         )
         conn.commit()
