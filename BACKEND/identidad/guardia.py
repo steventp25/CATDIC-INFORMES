@@ -137,6 +137,7 @@ POLITICAS = {
     ("GET", "/api/dudas/{duda_id}/refs"): Politica(CONSULTAR, _duda),
     # Obras y planos (obras.py). Subir planos certifica la revisión: revisar_autorizar (rev. 3)
     ("POST", "/api/proyectos"): Politica(admin=True),
+    ("DELETE", "/api/proyectos/{proyecto_id}"): Politica(ADMINISTRAR_OBRA, _P),
     ("POST", "/api/proyectos/{proyecto_id}/planos"): Politica(REVISAR_AUTORIZAR, _P),
     ("GET", "/api/proyectos/{proyecto_id}/planos"): Politica(CONSULTAR, _P),
     ("PUT", "/api/proyectos/{proyecto_id}/datos-obra"): Politica(REVISAR_AUTORIZAR, _P),   # se guardan 'confirmado'

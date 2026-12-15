@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 100" width="420" height="100">
+  <defs>
+    <linearGradient id="catdicGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0369a1"/>
+      <stop offset="100%" stop-color="#075985"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="10" width="80" height="80" rx="14" fill="#0B1F3A"/>
+  <path d="M22 72V28h14v44H22zm20-26h28v10H42V46zm0 16h28v10H42V62zm0-34h28v10H42V28z" fill="#38bdf8"/>
+  <rect x="22" y="28" width="14" height="44" fill="#ffffff"/>
+  <text x="102" y="56" font-family="Arial, Helvetica, sans-serif" font-weight="900" font-size="44" letter-spacing="3" fill="#0B1F3A">CATDIC</text>
+  <rect x="102" y="64" width="304" height="3" fill="url(#catdicGrad)"/>
+  <text x="102" y="83" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="11.5" letter-spacing="0.8" fill="#475569">SUPERVISIÓN E INGENIERÍA DE OBRA</text>
+</svg>

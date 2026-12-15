@@ -85,7 +85,7 @@
         iaModeloSel: 'gemini-3.5-flash-lite',
         iaElementos: [],
         iaProcesando: false,
-        disenoModo: 'prompt', // 'prompt' | 'manual' | 'gemini'
+        disenoModo: 'prompt', // 'prompt' | 'manual'
         disenoPromptTipo: 'TODO',
         disenoJsonInput: '',
         disenoExcelInput: '',
@@ -146,6 +146,10 @@
         cmdFiltro: '',
         modalNuevaObra: false,
         formObra: { nombre: '', tipo_servicio: 'Supervisión STP-MIVED', cliente: '', supervisor: '', no_licencia: '' },
+        modalEliminarObra: false,
+        confirmarEliminarTexto: '',
+        eliminandoObra: false,
+        subiendoPlanos: false,
         modalEscl: false,
         formEscl: { elemento: '', nivel: '', fcEquipo: '', fcDiseno: '280', lecturas: '' },
         modalSubirVisita: false,
@@ -323,6 +327,7 @@
         } else if (e.key === 'Escape') {
           self.cmdAbierto = false;
           self.modalNuevaObra = false;
+          self.modalEliminarObra = false;
           self.modalEscl = false;
           self.modalSubirVisita = false;
           self.modalCorr = false;
@@ -541,7 +546,6 @@
           self.dudaPlanoIndice = idx || null;
         }).catch(function () { self.dudaPlanoIndice = null; });
         this.cargarCampoNube(pid);
-        this.cargarEstadoIA(pid);
         var ds = this.dudas.filter(function (d) { return d.proyecto_id === pid; });
         this.dudaSelId = ds.length ? ds[0].id : null;
         if (ds.length) this.cargarContextoDuda(ds[0]);
@@ -1497,7 +1501,7 @@
       /* -------- Configuración: Planos, Ficha, Dropbox, Nueva obra -------- */
       subirPlanosObra: function () {
         var self = this;
-        if (!this.obraActual) return;
+        if (!this.obraActual || this.subiendoPlanos) return;
         var vec = document.getElementById('planoVecInput');
         var sel = document.getElementById('planoSelInput');
         if (!vec || !vec.files[0] || !sel || !sel.files[0]) {
@@ -1508,14 +1512,21 @@
         fd.append('vectorial', vec.files[0]);
         fd.append('sellado', sel.files[0]);
         fd.append('certifico', this.planosForm.certifico ? 'true' : 'false');
-        fd.append('etiqueta_revision', this.planosForm.etiqueta_revision);
+        fd.append('etiqueta_revision', '');
         fd.append('fecha_plano', this.planosForm.fecha_plano);
         fd.append('notas', this.planosForm.notas);
-        this.toast('Subiendo planos...');
-        C.api.enviarFormulario('/api/proyectos/' + encodeURIComponent(this.obraActual.id) + '/planos', fd).then(function () {
+        this.subiendoPlanos = true;
+        this.toast('Subiendo planos PDF (archivos grandes pueden tardar 1-2 min)...');
+        C.api.enviarFormulario('/api/proyectos/' + encodeURIComponent(this.obraActual.id) + '/planos', fd, { tiempo: 300000 }).then(function () {
+          self.subiendoPlanos = false;
           self.toast('Planos cargados y certificados');
+          if (vec) vec.value = '';
+          if (sel) sel.value = '';
           self.cargarDetalleObra(self.obraActual.id);
-        }, function (err) { self.toast(err.mensaje); });
+        }, function (err) {
+          self.subiendoPlanos = false;
+          self.toast(err.mensaje);
+        });
       },
 
       extraerDisenoPlano: function () {
@@ -1558,12 +1569,14 @@
       crearNuevaObra: function () {
         var self = this;
         if (!(this.formObra.nombre || '').trim()) return;
+        var srv = this.formObra.tipo_servicio || 'Supervisión STP-MIVED';
+        var tipo = /levantamiento|hv-/i.test(srv) ? 'Levantamiento' : 'Supervisión';
         C.api.post('/api/proyectos', {
           nombre: this.formObra.nombre.trim(),
-          tipo_servicio: this.formObra.tipo_servicio,
-          cliente: this.formObra.cliente.trim(),
-          supervisor: this.formObra.supervisor.trim(),
-          no_licencia: this.formObra.no_licencia.trim()
+          tipo: tipo,
+          cliente: (this.formObra.cliente || '').trim(),
+          supervisor: (this.formObra.supervisor || '').trim(),
+          no_licencia: (this.formObra.no_licencia || '').trim()
         }).then(function (r) {
           self.modalNuevaObra = false;
           self.formObra = { nombre: '', tipo_servicio: 'Supervisión STP-MIVED', cliente: '', supervisor: '', no_licencia: '' };
@@ -1572,6 +1585,36 @@
             if (r && r.proyecto && r.proyecto.id) self.abrirObra(r.proyecto.id, 'progreso');
           });
         }, function (err) { self.toast(err.mensaje); });
+      },
+
+      abrirModalEliminarObra: function () {
+        if (!this.obraActual) return;
+        this.confirmarEliminarTexto = '';
+        this.modalEliminarObra = true;
+      },
+
+      confirmarEliminarObra: function () {
+        var self = this;
+        if (!this.obraActual || this.eliminandoObra) return;
+        var nombre = String(this.obraActual.nombre || '').trim();
+        if (String(this.confirmarEliminarTexto || '').trim().toLowerCase() !== nombre.toLowerCase()) {
+          this.toast('Escribe el nombre exacto de la obra para confirmar');
+          return;
+        }
+        var pid = this.obraActual.id;
+        this.eliminandoObra = true;
+        C.api.del('/api/proyectos/' + encodeURIComponent(pid)).then(function () {
+          self.eliminandoObra = false;
+          self.modalEliminarObra = false;
+          self.confirmarEliminarTexto = '';
+          delete self.estadosObra[pid];
+          self.toast('Obra eliminada: ' + nombre);
+          self.irGlobal('obras');
+          self.recargarTodo();
+        }, function (err) {
+          self.eliminandoObra = false;
+          self.toast(err.mensaje);
+        });
       },
 
       /* -------- Reporte Semanal real -------- */
@@ -1600,7 +1643,7 @@
 
         <!-- Paleta Ctrl+K -->
         <div v-if="cmdAbierto" class="modal-backdrop top" @click.self="cmdAbierto = false">
-          <div class="modal-box">
+          <div class="modal-box cmd-box">
             <div class="modal-header">
               <div class="row" style="flex:1">
                 <span class="ct-mono tag-type" style="background:var(--accent);color:var(--accent-ink)">Ctrl K</span>
@@ -1626,24 +1669,52 @@
               <button class="btn btn-sm" @click="modalNuevaObra = false">Cerrar</button>
             </div>
             <div class="modal-body stack-sm">
-              <label class="stack-sm"><span class="muted">Nombre de la obra *</span><input v-model="formObra.nombre" class="input" placeholder="Ej. Torre P16 o Terra Living" /></label>
-              <div class="grid-2">
-                <label class="stack-sm">
-                  <span class="muted">Servicio</span>
-                  <select v-model="formObra.tipo_servicio" class="input">
-                    <option>Supervisión STP-MIVED</option>
-                    <option>Levantamiento HV-LEVEST</option>
-                    <option>Levantamiento y Evaluación HV-LEVEVAL</option>
-                    <option>Informe Técnico HV-INFTEC</option>
-                  </select>
-                </label>
-                <label class="stack-sm"><span class="muted">Licencia VUC / Ref.</span><input v-model="formObra.no_licencia" class="input ct-mono" /></label>
-                <label class="stack-sm"><span class="muted">Cliente</span><input v-model="formObra.cliente" class="input" /></label>
-                <label class="stack-sm"><span class="muted">Supervisor</span><input v-model="formObra.supervisor" class="input" /></label>
-              </div>
+              <label class="stack-sm"><span class="muted">Nombre de la obra *</span><input v-model="formObra.nombre" class="input" placeholder="Ej. Torre P16 o Terra Living" @keyup.enter="crearNuevaObra" /></label>
+              <label class="stack-sm">
+                <span class="muted">Servicio</span>
+                <select v-model="formObra.tipo_servicio" class="input">
+                  <option>Supervisión STP-MIVED</option>
+                  <option>Levantamiento HV-LEVEST</option>
+                  <option>Levantamiento y Evaluación HV-LEVEVAL</option>
+                  <option>Informe Técnico HV-INFTEC</option>
+                </select>
+              </label>
+              <details class="card-subtle" style="padding:10px 12px">
+                <summary class="muted" style="cursor:pointer;font-size:12px;font-weight:600">+ Datos adicionales (opcional — se pueden llenar después en Configuración)</summary>
+                <div class="grid-2" style="margin-top:10px">
+                  <label class="stack-sm"><span class="muted">Licencia VUC / Ref.</span><input v-model="formObra.no_licencia" class="input ct-mono" /></label>
+                  <label class="stack-sm"><span class="muted">Cliente</span><input v-model="formObra.cliente" class="input" /></label>
+                  <label class="stack-sm"><span class="muted">Supervisor</span><input v-model="formObra.supervisor" class="input" /></label>
+                </div>
+              </details>
               <div class="row" style="justify-content:flex-end;margin-top:8px">
                 <button class="btn" @click="modalNuevaObra = false">Cancelar</button>
                 <button class="btn btn-yellow" @click="crearNuevaObra">Crear obra</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Modal Confirmar Eliminar Obra -->
+        <div v-if="modalEliminarObra && obraActual" class="modal-backdrop" @click.self="modalEliminarObra = false">
+          <div class="modal-box">
+            <div class="modal-header">
+              <span class="ct-display c-bad" style="font-size:17px">Eliminar obra</span>
+              <button class="btn btn-sm" @click="modalEliminarObra = false">Cerrar</button>
+            </div>
+            <div class="modal-body stack-sm">
+              <div class="banner-err">
+                Esta acción eliminará permanentemente <strong>{{ obraActual.nombre }}</strong> junto con sus planos, visitas, dudas y elementos registrados. No se puede deshacer.
+              </div>
+              <label class="stack-sm">
+                <span class="muted">Escribe <strong>{{ obraActual.nombre }}</strong> para confirmar:</span>
+                <input v-model="confirmarEliminarTexto" class="input" :placeholder="obraActual.nombre" @keyup.enter="confirmarEliminarObra" />
+              </label>
+              <div class="row" style="justify-content:flex-end;margin-top:8px">
+                <button class="btn" @click="modalEliminarObra = false">Cancelar</button>
+                <button class="btn btn-danger" :disabled="eliminandoObra || confirmarEliminarTexto.trim().toLowerCase() !== String(obraActual.nombre || '').trim().toLowerCase()" @click="confirmarEliminarObra">
+                  {{ eliminandoObra ? 'Eliminando...' : 'Eliminar definitivamente' }}
+                </button>
               </div>
             </div>
           </div>
@@ -1794,7 +1865,7 @@
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
             </button>
             <button class="brand-btn" @click="irGlobal('obras')">
-              <div class="ct-mark"></div>
+              <img class="brand-logo" src="img/logo-catdic.jpg" alt="CATDIC" />
               <div>
                 <div class="ct-display brand-title">CATDIC Suite</div>
                 <div class="brand-sub">Supervisión STP · Levantamientos · Visor GPR · Campo v3</div>
@@ -2676,22 +2747,19 @@
                   <div class="grid-2">
                     <label class="stack-sm"><span class="muted">PDF Vectorial</span><input id="planoVecInput" type="file" accept=".pdf" class="input" /></label>
                     <label class="stack-sm"><span class="muted">PDF Sellado</span><input id="planoSelInput" type="file" accept=".pdf" class="input" /></label>
-                    <label class="stack-sm"><span class="muted">Revisión</span><input v-model="planosForm.etiqueta_revision" class="input" placeholder="Ej. Rev. 04" /></label>
-                    <label class="stack-sm"><span class="muted">Fecha plano</span><input v-model="planosForm.fecha_plano" class="input ct-mono" placeholder="DD/MM/AAAA" /></label>
                   </div>
+                  <label class="stack-sm" style="max-width:220px"><span class="muted">Fecha plano (opcional)</span><input v-model="planosForm.fecha_plano" class="input ct-mono" placeholder="DD/MM/AAAA" /></label>
                   <div class="row">
-                    <button class="btn btn-yellow" @click="subirPlanosObra">Subir planos</button>
-                    <button class="btn btn-subtle" @click="extraerDisenoPlano">Extraer tablas (código)</button>
+                    <button class="btn btn-yellow" :disabled="subiendoPlanos" @click="subirPlanosObra">{{ subiendoPlanos ? 'Subiendo planos...' : 'Subir planos' }}</button>
                   </div>
 
                   <div class="divider"></div>
-                  <!-- LLENADO DE TABLAS DE DISEÑO (3 MODOS: PROMPT+JSON, MANUAL/EXCEL, GEMINI API) -->
+                  <!-- LLENADO DE TABLAS DE DISEÑO (2 MODOS: PROMPT+JSON, MANUAL/EXCEL) -->
                   <div class="row-between">
                     <span class="ct-display" style="font-size:15px">Llenar Tablas de Diseño</span>
                     <div class="row" style="gap:4px">
                       <button class="btn btn-sm" :class="disenoModo === 'prompt' ? 'btn-yellow' : 'btn-subtle'" @click="disenoModo = 'prompt'">Prompt + JSON</button>
                       <button class="btn btn-sm" :class="disenoModo === 'manual' ? 'btn-yellow' : 'btn-subtle'" @click="disenoModo = 'manual'">A mano / Excel</button>
-                      <button class="btn btn-sm" :class="disenoModo === 'gemini' ? 'btn-yellow' : 'btn-subtle'" @click="disenoModo = 'gemini'">Gemini API</button>
                     </div>
                   </div>
 
@@ -2746,46 +2814,6 @@
                     <div class="row" style="justify-content:flex-end">
                       <button class="btn btn-subtle btn-sm" :disabled="disenoGuardando || !disenoExcelInput.trim()" @click="importarDisenoDesdeExcel">Importar filas de Excel</button>
                     </div>
-                  </div>
-
-                  <!-- MODO 3: GEMINI API DIRECTO -->
-                  <div v-if="disenoModo === 'gemini'" class="stack-sm">
-                    <div class="row-between">
-                      <span class="muted" style="font-size:12px">Lectura automática vía API de Google AI Studio</span>
-                      <div class="row" style="gap:6px">
-                        <span class="pill ct-mono" :class="iaEstado.configurada ? 'pill-ok' : 'pill-warn'">
-                          {{ iaEstado.configurada ? ('Conectada · ' + iaEstado.modelo) : 'Sin clave API local' }}
-                        </span>
-                        <button v-if="iaEstado.configurada" class="btn btn-sm btn-subtle" @click="iaEditandoClave = !iaEditandoClave">
-                          {{ iaEditandoClave ? 'Cancelar' : 'Cambiar clave' }}
-                        </button>
-                      </div>
-                    </div>
-                    <div v-if="!iaEstado.configurada || iaEditandoClave" class="card-subtle stack-sm" style="font-size:12px">
-                      <div>Pega tu <strong>Google Gemini API Key</strong> (se guarda solo en <code>C:\\Users\\Steve\\.gemini\\config\\gemini_api_key.txt</code>, nunca en git ni Drive):</div>
-                      <div class="row">
-                        <input type="password" v-model="iaClaveInput" class="input ct-mono" style="flex:1" placeholder="AIza... o AQ...." />
-                        <button class="btn btn-yellow btn-sm" @click="guardarClaveGemini">Guardar clave local</button>
-                      </div>
-                    </div>
-                    <div v-if="iaHojas.length" class="stack-sm" style="font-size:12px">
-                      <div class="muted">Selecciona las hojas de cuadros/tablas (máx. 10) para leer con Gemini API (recomendado: <code>gemini-3.5-flash-lite</code>):</div>
-                      <div class="row">
-                        <button v-for="h in iaHojas" :key="h.pagina" class="btn btn-sm ct-mono" :class="{ 'btn-yellow': iaPaginasSel.indexOf(h.pagina) >= 0 }" @click="toggleHojaIA(h.pagina)">
-                          p{{ h.pagina }}{{ h.elementos_ia ? (' (' + h.elementos_ia + ')') : '' }}
-                        </button>
-                      </div>
-                      <div class="row">
-                        <select v-model="iaModeloSel" class="input ct-mono" style="width:auto">
-                          <option v-for="m in (iaEstado.modelos_disponibles || ['gemini-3.5-flash-lite'])" :key="m" :value="m">{{ m }}</option>
-                        </select>
-                        <button class="btn btn-yellow" :disabled="iaProcesando || !iaEstado.configurada || !iaPaginasSel.length" @click="ejecutarExtraccionGemini">
-                          {{ iaProcesando ? 'Leyendo con Gemini...' : 'Extraer hojas con Gemini IA' }}
-                        </button>
-                        <button v-if="iaElementos.length" class="btn btn-subtle" @click="confirmarLoteIA">Confirmar lote IA ({{ iaElementos.length }})</button>
-                      </div>
-                    </div>
-                    <div v-else class="muted" style="font-size:12px">Sube un PDF vectorial arriba para habilitar la selección de hojas (o usa «Prompt + JSON» / «A mano» sin subir PDF).</div>
                   </div>
 
                   <!-- CATÁLOGO ACTUAL DE ELEMENTOS DE DISEÑO -->
@@ -2856,13 +2884,19 @@
                   <div><button class="btn btn-yellow" @click="guardarFichaProyecto">Guardar ficha</button></div>
                 </section>
 
-                <!-- Carpeta Dropbox (:ro) -->
+                <!-- Carpeta Dropbox (:ro) y Zona de Peligro -->
                 <section class="card stack-sm">
                   <span class="ct-display" style="font-size:16px">Carpeta Dropbox / Synology (:ro)</span>
                   <div class="muted" style="font-size:12px">Ruta absoluta a <code>LEVANTAMIENTO\\VISITA A OBRA</code> (solo lectura):</div>
                   <input v-model="formDropboxRuta" class="input ct-mono" placeholder="C:\\Users\\...\\LEVANTAMIENTO\\VISITA A OBRA" />
                   <div class="row">
                     <button class="btn btn-yellow" @click="conectarDropboxObra">Conectar y sincronizar</button>
+                  </div>
+                  <div class="divider" style="margin:10px 0"></div>
+                  <span class="ct-display c-bad" style="font-size:14px">Eliminar obra</span>
+                  <div class="muted" style="font-size:12px">Elimina esta obra y todos sus datos asociados (solo administradores de obra).</div>
+                  <div>
+                    <button class="btn btn-danger btn-sm" @click="abrirModalEliminarObra">Eliminar obra</button>
                   </div>
                 </section>
               </div>

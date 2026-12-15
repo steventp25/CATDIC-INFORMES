@@ -4,10 +4,12 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>CATDIC Suite · Entrar</title>
+    <link rel="icon" href="img/logo-catdic.svg" type="image/svg+xml">
     <style>
         :root {
             --bg: #eef0ee; --surface: #ffffff; --ink: #1c201d; --muted: #5c635e;
             --line: #d4d8d5; --accent: #f2b705; --accent-ink: #171917; --bad: #b8332a;
+            --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
         }
         @media (prefers-color-scheme: dark) {
             :root {
@@ -25,12 +27,27 @@
             width: 100%; max-width: 380px; background: var(--surface);
             border: 1px solid var(--line); border-radius: 12px; padding: 28px 24px;
             box-shadow: 0 14px 36px rgba(0, 0, 0, 0.08);
+            animation: cardIn 240ms var(--ease-out) both;
         }
-        .brand { display: flex; align-items: center; gap: 11px; margin-bottom: 18px; }
-        .mark {
-            width: 30px; height: 30px; border-radius: 6px; flex-shrink: 0;
-            background: repeating-linear-gradient(-45deg, #f2b705 0 6px, #1c201d 6px 12px);
-            border: 1.5px solid #1c201d;
+        @keyframes cardIn {
+            from { opacity: 0; transform: translateY(8px) scale(0.97); }
+            to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        .brand { display: flex; align-items: center; gap: 12px; margin-bottom: 18px; }
+        .mark-logo {
+            height: 40px; width: auto; max-width: 120px; border-radius: 7px;
+            object-fit: contain; display: block; flex-shrink: 0;
+            border: 1px solid var(--line); background: #fff; padding: 2px;
+        }
+        button {
+            margin-top: 20px; width: 100%; padding: 10px 12px; font: inherit; font-weight: 700;
+            border: 0; border-radius: 8px; background: var(--accent); color: var(--accent-ink); cursor: pointer;
+            transition: transform 120ms var(--ease-out), filter 140ms ease;
+        }
+        button:active:not(:disabled) { transform: scale(0.98); }
+        @media (prefers-reduced-motion: reduce) {
+            main { animation: none; }
+            button { transition: none; }
         }
         h1 {
             margin: 0; font-family: 'Bahnschrift', 'Arial Narrow', system-ui, sans-serif;
@@ -43,19 +60,13 @@
             border: 1px solid var(--line); border-radius: 8px; outline: none;
         }
         input:focus { border-color: var(--accent); }
-        button {
-            margin-top: 20px; width: 100%; padding: 10px 12px; font: inherit; font-weight: 700;
-            border: 0; border-radius: 8px; background: var(--accent); color: var(--accent-ink); cursor: pointer;
-        }
-        button:hover:not(:disabled) { filter: brightness(0.96); }
-        button:disabled { opacity: .6; cursor: default; }
         #mensaje { min-height: 1.4em; margin: 12px 0 0; color: var(--bad); font-size: .85rem; }
     </style>
 </head>
 <body>
 <main>
     <div class="brand">
-        <div class="mark"></div>
+        <img class="mark-logo" src="img/logo-catdic.jpg" alt="CATDIC">
         <div>
             <h1>CATDIC Suite</h1>
             <p class="sub">Supervisión · Levantamiento · Visor GPR</p>

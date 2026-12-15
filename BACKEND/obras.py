@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 import pymupdf
+from pypdf import PdfReader
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
@@ -166,10 +167,11 @@ def _guardar_en_temporal(subida, carpeta: Path, etiqueta: str) -> Dict:
     if total == 0:
         raise ErrorObra(f"El archivo {etiqueta} está vacío.")
     try:
-        with pymupdf.Document(stream=destino.read_bytes(), filetype="pdf") as doc:  # por bytes: no deja el archivo abierto
-            if doc.needs_pass:
+        with open(destino, "rb") as pdf_f:  # streaming desde disco: baja RAM en nube y cierra el handle en Windows
+            lector = PdfReader(pdf_f, strict=False)
+            if lector.is_encrypted:
                 raise ErrorObra(f"El PDF {etiqueta} está protegido con contraseña.")
-            paginas = len(doc)
+            paginas = len(lector.pages)
     except ErrorObra:
         raise
     except Exception as exc:  # noqa: BLE001 — cualquier PDF ilegible
@@ -482,6 +484,95 @@ def api_crear_proyecto(cuerpo: ProyectoNuevo):
     try:
         return {"proyecto": crear_proyecto(cuerpo.model_dump(exclude={"funciones_creador"}),
                                            en_transaccion=membresia_del_creador if contexto.usuario_id() else None)}
+    except ErrorObra as exc:
+        raise _http(exc)
+
+
+def _tablas_existentes(conn) -> set:
+    import bd
+    if bd.es_postgres():
+        filas = conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'").fetchall()
+    else:
+        filas = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    return {str(r[0]).lower() for r in filas}
+
+
+def eliminar_proyecto(proyecto_id: str, usuario: Optional[str] = None) -> Dict:
+    """Elimina una obra y todos sus registros dependientes de forma atómica (SQLite y PostgreSQL), dejando auditoría."""
+    usuario = usuario or _usuario()
+    conn = get_connection()
+    try:
+        fila = dict(_proyecto(conn, proyecto_id))
+        tablas = _tablas_existentes(conn)
+        _transaccion(conn)
+        try:
+            def _del(tabla: str, sql: str, params: tuple) -> None:
+                if tabla in tablas:
+                    conn.execute(sql, params)
+
+            if "fotos_elemento" in tablas and "elementos_campo" in tablas:
+                conn.execute(
+                    "DELETE FROM fotos_elemento WHERE elemento_id IN (SELECT id FROM elementos_campo WHERE proyecto_id = ?)",
+                    (proyecto_id,),
+                )
+            _del("ruta_puntos", "DELETE FROM ruta_puntos WHERE proyecto_id = ?", (proyecto_id,))
+            _del("escaneos_gpr", "DELETE FROM escaneos_gpr WHERE proyecto_id = ?", (proyecto_id,))
+            _del("elementos_campo", "DELETE FROM elementos_campo WHERE proyecto_id = ?", (proyecto_id,))
+            _del("plantas", "DELETE FROM plantas WHERE proyecto_id = ?", (proyecto_id,))
+            _del("campo_paquetes_v3", "DELETE FROM campo_paquetes_v3 WHERE proyecto_id = ?", (proyecto_id,))
+            _del("informes_nube", "DELETE FROM informes_nube WHERE proyecto_id = ?", (proyecto_id,))
+            _del("suite_obra_estado", "DELETE FROM suite_obra_estado WHERE proyecto_id = ?", (proyecto_id,))
+            if "pedido_fuentes" in tablas and "pedidos" in tablas:
+                conn.execute(
+                    "DELETE FROM pedido_fuentes WHERE pedido_id IN (SELECT id FROM pedidos WHERE obra_id = ?)",
+                    (proyecto_id,),
+                )
+            _del("pedidos", "DELETE FROM pedidos WHERE obra_id = ?", (proyecto_id,))
+            if "elementos_visita" in tablas and "visitas" in tablas:
+                conn.execute(
+                    "DELETE FROM elementos_visita WHERE visita_id IN (SELECT id FROM visitas WHERE proyecto_id = ?)",
+                    (proyecto_id,),
+                )
+            _del("dudas_y_hallazgos", "DELETE FROM dudas_y_hallazgos WHERE proyecto_id = ?", (proyecto_id,))
+            _del("certificaciones_tabla", "DELETE FROM certificaciones_tabla WHERE proyecto_id = ?", (proyecto_id,))
+            _del("tablas_extraidas", "DELETE FROM tablas_extraidas WHERE proyecto_id = ?", (proyecto_id,))
+            _del("elementos_diseno", "DELETE FROM elementos_diseno WHERE proyecto_id = ?", (proyecto_id,))
+            _del("equivalencias_nivel", "DELETE FROM equivalencias_nivel WHERE proyecto_id = ?", (proyecto_id,))
+            _del("zonas_planta", "DELETE FROM zonas_planta WHERE proyecto_id = ?", (proyecto_id,))
+            _del("propuestas_proyecto", "DELETE FROM propuestas_proyecto WHERE proyecto_id = ?", (proyecto_id,))
+            _del("visitas", "DELETE FROM visitas WHERE proyecto_id = ?", (proyecto_id,))
+            _del("planos", "DELETE FROM planos WHERE proyecto_id = ?", (proyecto_id,))
+            _del("obra_datos_usuario", "DELETE FROM obra_datos_usuario WHERE proyecto_id = ?", (proyecto_id,))
+            _del("ordenes_trabajo", "DELETE FROM ordenes_trabajo WHERE proyecto_id = ?", (proyecto_id,))
+            _del("obra_servicios", "DELETE FROM obra_servicios WHERE obra_id = ?", (proyecto_id,))
+            _del("membresias", "DELETE FROM membresias WHERE obra_id = ?", (proyecto_id,))
+            conn.execute("DELETE FROM proyectos WHERE id = ?", (proyecto_id,))
+            _auditar(conn, "ELIMINAR_PROYECTO", proyecto_id,
+                     {"nombre": fila.get("nombre", ""), "tipo": fila.get("tipo", "")}, usuario)
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+    # Limpieza de carpeta local de planos/datos si existe (solo dentro de datos_raiz, nunca fuera)
+    try:
+        raiz = config.obtener_datos_raiz().resolve()
+        carpeta = (raiz / proyecto_id).resolve()
+        if carpeta.exists() and raiz in carpeta.parents:
+            shutil.rmtree(carpeta, ignore_errors=True)
+    except Exception:
+        pass
+
+    return {"id": proyecto_id, "nombre": fila.get("nombre", ""), "eliminado": True}
+
+
+@router.delete("/api/proyectos/{proyecto_id}")
+def api_eliminar_proyecto(proyecto_id: str):
+    try:
+        return eliminar_proyecto(proyecto_id)
     except ErrorObra as exc:
         raise _http(exc)
 
