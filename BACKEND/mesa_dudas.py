@@ -153,7 +153,7 @@ def leer_refs_duda(duda_id: int) -> Dict:
         if conn.execute("SELECT 1 FROM dudas_y_hallazgos WHERE id = ?", (duda_id,)).fetchone() is None:
             raise DudaNoEncontrada(f"No existe la duda {duda_id}.")
         fila = conn.execute("""SELECT datos_json FROM trabajo_eventos
-                               WHERE tipo = 'duda' AND json_extract(datos_json, '$.duda_id') = ?
+                               WHERE tipo = 'duda' AND CAST(json_extract(datos_json, '$.duda_id') AS INTEGER) = ?
                                ORDER BY creado DESC, n DESC LIMIT 1""", (duda_id,)).fetchone()
     finally:
         conn.close()

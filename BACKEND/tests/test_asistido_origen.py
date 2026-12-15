@@ -19,6 +19,10 @@ def conn(tmp_path, monkeypatch):
     database.inicializar_bd()
     c = database.get_connection()
     c.execute("PRAGMA foreign_keys = OFF")
+    # Suite S1: en PostgreSQL las claves foráneas no se pueden apagar; la obra sintética 'p' tiene que existir
+    c.execute("INSERT INTO proyectos (id, nombre, tipo, formato_defecto, actualizado) "
+              "VALUES ('p', 'SINTÉTICA', 'Supervisión', 'STP-MIVED', 'x')")
+    c.commit()
     yield c
     c.close()
 

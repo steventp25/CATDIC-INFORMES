@@ -4,6 +4,7 @@ import json
 from datetime import datetime, date
 from pathlib import Path
 
+import bd
 import config
 import migracion_fundacion
 from identidad import contexto
@@ -88,6 +89,11 @@ _DISPARADORES_IDENTIDAD = (
 
 
 def _instalar_identidad(conn) -> None:
+    if isinstance(conn, bd.ConexionPG):
+        # PostgreSQL: los disparadores son fijos (bd/esquema_postgres.sql) y leen el usuario de la sesión
+        if contexto.actual() is not None and contexto.usuario_id() is not None:
+            conn.fijar_identidad(contexto.usuario_id(), contexto.login())
+        return
     conn.create_function("catdic_usuario_id", 0, contexto.usuario_id)
     conn.create_function("catdic_usuario_login", 0, contexto.login)
     if contexto.actual() is None or contexto.usuario_id() is None:
@@ -101,13 +107,21 @@ def _instalar_identidad(conn) -> None:
 
 def get_connection():
     # La ruta se resuelve en cada llamada (config / CATDIC_DB_PATH) para poder probar con BD temporal
-    conn = sqlite3.connect(config.obtener_db_path(), timeout=ESPERA_BD_SEGUNDOS)
-    conn.row_factory = sqlite3.Row
+    # Suite S1: el motor sale de CATDIC_DB_URL (bd/__init__.py); sin ella, SQLite exactamente como antes
+    conn = bd.conectar(config.obtener_db_path(), ESPERA_BD_SEGUNDOS)
     conn.execute("PRAGMA foreign_keys = ON;")
     _instalar_identidad(conn)
     return conn
 
 def inicializar_bd():
+    if bd.es_postgres():
+        # PostgreSQL nace con el esquema vigente completo: las migraciones migrar_* son para bases SQLite viejas
+        conn = get_connection()
+        try:
+            bd.crear_esquema_postgres(conn)
+        finally:
+            conn.close()
+        return
     conn = get_connection()
     cursor = conn.cursor()
 
@@ -486,18 +500,22 @@ def _visitas_esta_migrada(conn) -> bool:
                 return True
     return False
 
-def _ruta_respaldo(db_path: Path, ahora: datetime) -> Path:
+def _ruta_respaldo(db_path: Path, ahora: datetime, extension: str = ".db") -> Path:
     """catdic_local.backup-AAAAMMDD-HHMMSS.db junto a la BD; nunca pisa uno existente (v2, v3...)."""
     base = f"{db_path.stem}.backup-{ahora.strftime('%Y%m%d-%H%M%S')}"
-    destino = db_path.with_name(f"{base}.db")
+    destino = db_path.with_name(f"{base}{extension}")
     n = 2
     while destino.exists():
-        destino = db_path.with_name(f"{base} v{n}.db")
+        destino = db_path.with_name(f"{base} v{n}{extension}")
         n += 1
     return destino
 
 def _respaldar_bd(conn, db_path: Path) -> Path:
     """Copia consistente de la BD (API de respaldo de SQLite) a un archivo nuevo."""
+    if isinstance(conn, bd.ConexionPG):
+        # PostgreSQL: pg_dump a un archivo nuevo junto a donde iría el respaldo de SQLite (nunca pisa otro)
+        destino = _ruta_respaldo(db_path, datetime.now(), ".dump")
+        return bd.respaldar_postgres(destino)
     destino = _ruta_respaldo(db_path, datetime.now())
     copia = sqlite3.connect(destino)
     try:

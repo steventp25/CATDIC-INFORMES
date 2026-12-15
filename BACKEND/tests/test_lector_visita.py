@@ -2,6 +2,8 @@
 # Etapa 3 · T3 — Lector del PDF de visita -> elementos_visita (PLANES/etapa-3.md, T3;
 # PLANES/etapa-3-reconocimiento-visita.md). PDF y fotos # SINTÉTICO generados en la prueba; las
 # etiquetas de ejemplo son literales copiadas de las visitas REALES #17 y #20 (solo el texto).
+# Suite S1: los respaldos son .db con SQLite y .dump con PostgreSQL: se buscan como backup-*.*
+import bd
 import io
 import json
 import sqlite3
@@ -84,7 +86,7 @@ def entorno(tmp_path, monkeypatch):
 
 
 def _bd():
-    conn = sqlite3.connect(config.obtener_db_path())
+    conn = bd.conectar(config.obtener_db_path(), 15.0)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -298,7 +300,7 @@ def test_o1_un_pdf_rechazado_tambien_pasa_la_visita_a_con_dudas(entorno):
 def test_o5_respalda_por_defecto_y_tambien_antes_de_rechazar(entorno):
     pdf = _pdf_visita(entorno / "v.pdf", PAGINAS)
     lector_visita.cargar_visita(VISITA_ID, ruta_pdf=pdf)  # sin pasar respaldar
-    respaldos = list((entorno / "bd").glob("catdic_prueba.backup-*.db"))
+    respaldos = list((entorno / "bd").glob("catdic_prueba.backup-*.*"))
     assert len(respaldos) == 1
     doc = pymupdf.open()
     doc.new_page().insert_text((72, 72), "Plano")
@@ -306,7 +308,7 @@ def test_o5_respalda_por_defecto_y_tambien_antes_de_rechazar(entorno):
     doc.close()
     with pytest.raises(ValueError):
         lector_visita.cargar_visita(VISITA_ID, ruta_pdf=entorno / "plano.pdf")
-    assert len(list((entorno / "bd").glob("catdic_prueba.backup-*.db"))) == 2  # el rechazo también respaldó
+    assert len(list((entorno / "bd").glob("catdic_prueba.backup-*.*"))) == 2  # el rechazo también respaldó
 
 
 def test_actualiza_fotos_json_sin_duplicar_filas_ni_dudas_cuando_cambia_la_hora(entorno):
@@ -409,7 +411,7 @@ def test_auditoria_con_el_usuario_que_ejecuta_y_respaldo_opcional(entorno, monke
     assert fila["usuario"] == "usuario_sintetico" and fila["entidad_id"] == VISITA_ID
     detalle = json.loads(fila["detalle_json"])
     assert detalle["grupos"] == 3 and detalle["respaldo"] == r["respaldo"]
-    assert list((entorno / "bd").glob("catdic_prueba.backup-*.db"))
+    assert list((entorno / "bd").glob("catdic_prueba.backup-*.*"))
 
 
 def test_visita_inexistente_o_con_varios_pdf(entorno):

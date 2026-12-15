@@ -1,6 +1,7 @@
 # BACKEND/tests/test_equivalencias_nivel.py
 # Etapa 7 · T6 — Cruce por ID + nivel cuando el diseño no trae EJES, con la equivalencia de niveles que da el usuario.
 # Todo SINTÉTICO (obra, plano, elementos y visita inventados solo para probar las reglas; no son datos de un proyecto).
+# Suite S1: los respaldos son .db con SQLite y .dump con PostgreSQL: se buscan como backup-*.*
 import json
 
 import pytest
@@ -249,6 +250,7 @@ def test_conjunto_sin_ningun_tramo_del_id_es_duda_de_equivalencia(entorno):
     assert "FUNDACIONES @ E-3" in d[0]["pregunta"] and "E-3 @ E-8" in d[0]["pregunta"]
 
 
+@pytest.mark.solo_sqlite  # Suite S1: migración de una base SQLite vieja
 def test_migracion_de_la_tabla_de_un_solo_rango_conserva_las_filas(entorno):
     with _bd() as conn:
         conn.execute("DROP TABLE equivalencias_nivel")
@@ -278,7 +280,7 @@ def _auditoria():
 
 
 def _respaldos(entorno):
-    return list((entorno["tmp"] / "bd").glob("*.backup-*.db"))
+    return list((entorno["tmp"] / "bd").glob("*.backup-*.*"))
 
 
 def _item(nivel, *rangos):
@@ -313,7 +315,7 @@ def test_put_guarda_la_lista_por_nivel_respalda_y_audita(cliente):
     assert len(a) == 1 and a[0]["accion"] == eq.ACCION_GUARDAR and a[0]["entidad_id"] == PID
     detalle = json.loads(a[0]["detalle_json"])
     assert detalle["cambios"][0] == {"nivel_visita": "S-2", "anterior": [], "nuevo": [RANGO, "FUNDACIONES @ E-3"]}
-    assert detalle["respaldo"].endswith(".db")
+    assert detalle["respaldo"].endswith((".db", ".dump"))
 
 
 def test_put_reemplaza_la_lista_del_nivel_y_lista_vacia_lo_borra(cliente):

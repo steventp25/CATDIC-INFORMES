@@ -5,6 +5,7 @@
 # BD, Dropbox, datos, caché y salida temporales. Todo es # SINTÉTICO: obra, plano, elementos de diseño, visita y
 # fotos inventados solo para probar las reglas; no son datos de ningún proyecto. Las pruebas que generan el STP
 # (Chromium de Playwright) se saltan con un mensaje si el navegador no está instalado.
+import bd
 import base64
 import functools
 import io
@@ -72,7 +73,7 @@ def _pdf_visita(ruta: Path, etiquetas):
 
 
 def _bd():
-    conn = sqlite3.connect(config.obtener_db_path())
+    conn = bd.conectar(config.obtener_db_path(), 15.0)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -122,9 +123,14 @@ def entorno(tmp_path, monkeypatch):
 def _zona(estado="confirmado", rect=(0, 0, 792, 612), pagina=1):
     """Zona de planta de la hoja (T12), SINTÉTICA: por omisión la hoja entera del vectorial de prueba."""
     with _bd() as conn:
-        conn.execute("""INSERT OR REPLACE INTO zonas_planta (proyecto_id, plano_id, pagina, rect_json, estado, origen,
+        # Suite S1: ON CONFLICT ... DO UPDATE vale en SQLite y en PostgreSQL (INSERT OR REPLACE solo en SQLite)
+        conn.execute("""INSERT INTO zonas_planta (proyecto_id, plano_id, pagina, rect_json, estado, origen,
                         fuente_json, motivo, actualizado_por, actualizado)
-                        VALUES (?, 1, ?, ?, ?, 'manual', '{}', NULL, 'prueba', 'x')""",
+                        VALUES (?, 1, ?, ?, ?, 'manual', '{}', NULL, 'prueba', 'x')
+                        ON CONFLICT(plano_id, pagina) DO UPDATE SET proyecto_id = excluded.proyecto_id,
+                            rect_json = excluded.rect_json, estado = excluded.estado, origen = excluded.origen,
+                            fuente_json = excluded.fuente_json, motivo = excluded.motivo,
+                            actualizado_por = excluded.actualizado_por, actualizado = excluded.actualizado""",
                      (PID, pagina, json.dumps(list(rect)), estado))
 
 
@@ -1106,6 +1112,7 @@ def test_t9_equivalencias_de_sin_tabla_es_vacia_y_no_la_crea(tmp_path):
         conn.close()
 
 
+@pytest.mark.solo_sqlite  # Suite S1: base SQLite vieja sin la tabla
 def test_t9_el_procesador_cruza_en_una_bd_sin_tabla_de_equivalencias(entorno):
     with _bd() as conn:
         conn.execute("DROP TABLE equivalencias_nivel")
