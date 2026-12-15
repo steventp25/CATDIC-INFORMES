@@ -22,10 +22,12 @@ from identidad.rutas import router as router_identidad
 from pedidos import router as router_pedidos
 from mesa_dudas import router as router_mesa_dudas
 from obras import planos_vigentes, router as router_obras
+from plano.asistido.rutas import router as router_asistido
 from plano.confirmacion import router as router_confirmacion
 from plano.extractor import router as router_extractor
 from visor import router as router_visor
 from visitas_obra import router as router_visitas_obra
+from suite_panel.rutas import router as router_suite_panel
 from sync.sincronizador import ProyectoNoEncontrado, sincronizar
 
 RUTA_FRONTEND = Path(__file__).resolve().parent.parent / "FRONTEND"
@@ -250,11 +252,13 @@ app.include_router(router_mesa_dudas)
 app.include_router(router_obras)  # Etapa 2 · T4n: crear obra, planos y datos del usuario
 app.include_router(router_visor)  # Etapa 2 · T5n: visor del vectorial y recuadros
 app.include_router(router_extractor)  # Etapa 2 · T6n: extractor de las tablas de aplicación del vectorial
+app.include_router(router_asistido)   # Lectura asistida Gemini IA + confirmación por lote IA:
 app.include_router(router_confirmacion)  # Etapa 2 · T7n: confirmación de los datos extraídos del plano
 app.include_router(router_visitas_obra)  # Etapa 2 · T4v: subir visita o conectar la obra con Dropbox
 app.include_router(router_equivalencias_nivel)  # Etapa 7 · T6: equivalencia nivel de la visita -> rango impreso
 app.include_router(router_cabecera_propuesta)  # Etapa 7 · T7: cabecera propuesta desde STP entregados (solo lectura)
 app.include_router(router_cabecera_proyecto)  # Etapa 7 · T15: cabecera del proyecto editable (GET/PUT)
+app.include_router(router_suite_panel)      # S6: estado de obra, paquete Campo v3 desde UI, semanal y catálogo GPR
 
 
 # Se monta al final para que /api/* conserve prioridad. Un solo servidor local entrega

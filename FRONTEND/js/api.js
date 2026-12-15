@@ -36,14 +36,16 @@
   }
 
   function url(ruta, consulta) {
-    if (!consulta) return ruta;
+    var base = window.CATDIC_API_BASE || '';
+    var full = base + ruta;
+    if (!consulta) return full;
     var q = new URLSearchParams();
     Object.keys(consulta).forEach(function (k) {
       var v = consulta[k];
       if (v !== undefined && v !== null && v !== '') q.append(k, String(v));
     });
     var s = q.toString();
-    return s ? ruta + (ruta.indexOf('?') === -1 ? '?' : '&') + s : ruta;
+    return s ? full + (full.indexOf('?') === -1 ? '?' : '&') + s : full;
   }
 
   /* pedir(metodo, ruta, opciones)
