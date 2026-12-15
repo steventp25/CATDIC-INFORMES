@@ -199,6 +199,9 @@ POLITICAS = {
 
 def hosts_permitidos() -> set:
     extra = {h.strip().lower() for h in os.environ.get(ENV_HOSTS, "").split(",") if h.strip()}
+    render_host = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip().lower()
+    if render_host:
+        extra.add(render_host)
     return HOSTS_LOCALES | extra
 
 

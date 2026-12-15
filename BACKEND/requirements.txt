@@ -21,3 +21,6 @@ psycopg[binary]==3.3.9
 
 # Suite S2: migraciones versionadas de esquema (SQLite y PostgreSQL 17)
 alembic==1.20.1
+
+# Suite S6 / IA Planos / Campo Nube Supabase: cliente HTTP
+httpx>=0.28.0
