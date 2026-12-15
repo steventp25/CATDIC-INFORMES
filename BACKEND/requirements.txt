@@ -18,3 +18,6 @@ python-multipart>=0.0.32
 
 # Suite S1: conector de PostgreSQL (solo se usa si CATDIC_DB_URL apunta a PostgreSQL; con SQLite no se importa)
 psycopg[binary]==3.3.9
+
+# Suite S2: migraciones versionadas de esquema (SQLite y PostgreSQL 17)
+alembic==1.20.1
