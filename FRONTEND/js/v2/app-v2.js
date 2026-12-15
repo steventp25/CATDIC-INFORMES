@@ -113,6 +113,8 @@
         visorExterno: { disponible: false, url: 'http://127.0.0.1:8765', version: '' },
         gprVistaModo: 'completo', // 'completo' | 'rapido'
         visorEscaneoSel: '',
+        visorVisitaSel: '',
+        visorObraCargadaId: '',
         formGprCarpeta: '',
 
         // Modal Bitácora CATDIC-CAMPO (.catdic-visita.json) con previsualización
@@ -267,7 +269,11 @@
       visorIframeUrl: function () {
         var base = this.visorObraUrl;
         if (this.visorEscaneoSel && base.indexOf('?obra=') >= 0) {
-          return base + '&escaneo=' + encodeURIComponent(this.visorEscaneoSel);
+          var url = base + '&escaneo=' + encodeURIComponent(this.visorEscaneoSel);
+          if (this.visorVisitaSel) {
+            url += '&visita=' + encodeURIComponent(this.visorVisitaSel);
+          }
+          return url;
         }
         return base;
       },
@@ -496,7 +502,11 @@
 
       cargarDetalleObra: function (pid) {
         var self = this;
-        this.visorEscaneoSel = '';
+        if (this.visorObraCargadaId !== pid) {
+          this.visorEscaneoSel = '';
+          this.visorVisitaSel = '';
+          this.visorObraCargadaId = pid;
+        }
         this.cargarEstadoObra(pid, true);
         var p = this.proyectos.find(function (x) { return x.id === pid; });
         if (p) {
@@ -1224,12 +1234,19 @@
       urlVisorEscaneo: function (num) {
         var base = this.visorObraUrl;
         if (!num || base.indexOf('?obra=') < 0) return '';
-        return base + '&escaneo=' + encodeURIComponent(String(num).trim());
+        var url = base + '&escaneo=' + encodeURIComponent(String(num).trim());
+        var visita = this.campoPaqDetalle && this.campoPaqDetalle.paquete && this.campoPaqDetalle.paquete.nombre_visita;
+        if (visita && String(visita).trim()) {
+          url += '&visita=' + encodeURIComponent(String(visita).trim());
+        }
+        return url;
       },
 
       abrirEscaneoEnVisor: function (num) {
         if (!num) return;
         this.visorEscaneoSel = String(num).trim();
+        var visita = this.campoPaqDetalle && this.campoPaqDetalle.paquete && this.campoPaqDetalle.paquete.nombre_visita;
+        this.visorVisitaSel = visita ? String(visita).trim() : '';
         this.gprVistaModo = 'completo';
         this.cambiarTabObra('gpr');
       },
@@ -1237,6 +1254,7 @@
       guardarGprCarpeta: function () {
         var val = String(this.formGprCarpeta || '').trim();
         this.visorEscaneoSel = '';
+        this.visorVisitaSel = '';
         this.guardarEstadoObra({ gpr_carpeta: val }, val ? ('Visor GPR vinculado a «' + val + '»') : 'Nombre GPR restablecido al nombre de la obra');
       },
 
@@ -2143,7 +2161,7 @@
                     </button>
                   </div>
                   <div class="row">
-                    <span v-if="visorEscaneoSel" class="pill ct-mono pill-ok">Escaneo #{{ visorEscaneoSel }} <button style="margin-left:4px;font-weight:700" title="Ver toda la obra" @click="visorEscaneoSel = ''">×</button></span>
+                    <span v-if="visorEscaneoSel" class="pill ct-mono pill-ok">Escaneo #{{ visorEscaneoSel }}<template v-if="visorVisitaSel"> · {{ visorVisitaSel }}</template> <button style="margin-left:4px;font-weight:700" title="Ver toda la obra" @click="visorEscaneoSel = ''; visorVisitaSel = ''">×</button></span>
                     <a v-if="visorExterno.disponible" :href="visorIframeUrl" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir visor en pestaña ↗</a>
                     <button class="btn btn-sm btn-subtle" @click="cargarCatalogoGpr">Reconectar visor</button>
                   </div>
