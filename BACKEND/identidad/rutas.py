@@ -1,6 +1,7 @@
 # backend/identidad/rutas.py
 # Fundación F2 (contrato §5): sesión, usuarios (es_admin), obras autorizadas y membresías por obra.
 import json
+import os
 from datetime import datetime
 from typing import List, Optional
 
@@ -38,6 +39,14 @@ class Entrada(BaseModel):
     contrasena: str
 
 
+def _es_https(request: Request) -> bool:
+    """Activa cookie Secure automáticamente bajo HTTPS / proxy inverso (Render, Railway, Dokploy)."""
+    if os.environ.get("CATDIC_COOKIE_SEGURA", "").strip() == "1":
+        return True
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https"
+
+
 @router.post("/api/sesion")
 def api_entrar(cuerpo: Entrada, request: Request, response: Response):
     direccion = request.client.host if request.client else "desconocida"
@@ -46,10 +55,9 @@ def api_entrar(cuerpo: Entrada, request: Request, response: Response):
     except sesiones.EntradaRechazada as exc:
         cabeceras = {"Retry-After": str(exc.espera_segundos)} if exc.espera_segundos else None
         raise HTTPException(status_code=exc.status, detail=str(exc), headers=cabeceras) from None
-    # HttpOnly + SameSite=Strict. Sin Secure: el servidor solo escucha en 127.0.0.1 (abrirlo a la red exige HTTPS
-    # y Secure, y no lo hace F2: contrato §4.1).
+    # HttpOnly + SameSite=Strict; Secure se activa automáticamente en HTTPS (nube) y queda False en 127.0.0.1 HTTP.
     response.set_cookie(sesiones.COOKIE, token, max_age=int(sesiones.DURACION_TOTAL.total_seconds()),
-                        httponly=True, samesite="strict", path="/")
+                        httponly=True, samesite="strict", secure=_es_https(request), path="/")
     return {"usuario": _yo(usuario)}
 
 
@@ -76,9 +84,9 @@ def api_quien_soy():
 
 
 @router.delete("/api/sesion")
-def api_salir(response: Response):
+def api_salir(request: Request, response: Response):
     sesiones.salir(contexto.actual())
-    response.delete_cookie(sesiones.COOKIE, path="/", samesite="strict", httponly=True)
+    response.delete_cookie(sesiones.COOKIE, path="/", samesite="strict", httponly=True, secure=_es_https(request))
     return {"status": "ok"}
 
 

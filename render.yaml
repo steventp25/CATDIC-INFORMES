@@ -1,0 +1,34 @@
+# Render Blueprint — CATDIC Suite 24/7 en la nube (conectada a Supabase PG 17)
+# Conecta el repo steventp25/CATDIC-INFORMES en https://dashboard.render.com -> New -> Blueprint
+# y completa las 4 variables secretas (sync: false) sin guardar jamás claves en git.
+
+services:
+  - type: web
+    name: catdic-suite
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free # Cambia a "starter" ($7/mes) cuando quieras evitar hibernación y usar Playwright PDF en producción
+    region: oregon # Misma zona costa oeste (us-west-2) que tu proyecto Supabase nevbfxronrkevazczqsy
+    healthCheckPath: /entrar.html
+    autoDeploy: true
+    envVars:
+      - key: CATDIC_DB_URL
+        sync: false # Pegar DATABASE_URL (Session Pooler IPv4 puerto 5432 + ?sslmode=require) de supabase_catdic_prueba.env
+      - key: SUPABASE_URL
+        sync: false # https://nevbfxronrkevazczqsy.supabase.co
+      - key: CATDIC_CAMPO_TOKEN
+        sync: false # Token CATDIC_CAMPO_TOKEN de supabase_catdic_prueba.env
+      - key: GEMINI_API_KEY
+        sync: false # Tu clave de Google AI Studio (opcional si solo usas Prompt+JSON / Manual)
+      - key: CATDIC_COOKIE_SEGURA
+        value: "1"
+      - key: CATDIC_DATOS_RAIZ
+        value: /data/datos
+      - key: CATDIC_CACHE_RAIZ
+        value: /data/cache
+      - key: CATDIC_SALIDA_PRUEBAS
+        value: /data/salida
+      - key: CATDIC_DROPBOX_RAIZ
+        value: /mnt/dropbox
+      - key: CATDIC_PG_DUMP
+        value: /usr/bin/pg_dump
