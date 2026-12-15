@@ -1,0 +1,18 @@
+# Configuración de Supabase para CATDIC-SUITE
+# Proyecto remoto: nevbfxronrkevazczqsy (PostgreSQL 17)
+# Integración GitHub ↔ Supabase: Working directory = "."
+
+project_id = "catdic-suite"
+
+[db]
+major_version = 17
+
+[functions.recibir-paquete-v3]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/recibir-paquete-v3/index.ts"
+
+[functions.leer-archivo-campo]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/leer-archivo-campo/index.ts"
