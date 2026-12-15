@@ -14,8 +14,9 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import httpx
 from fastapi import APIRouter, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 import config
@@ -883,5 +884,235 @@ def guardar_clave_gemini_local(cuerpo: ClaveIAPayload):
     ruta.parent.mkdir(parents=True, exist_ok=True)
     ruta.write_text(clave + "\n", encoding="utf-8")
     return {"status": "ok", "estado": lector_api.estado_api()}
+
+
+# =============================================================================
+# Visitas en la nube desde CATDIC-CAMPO v3 (Supabase PostgreSQL + Storage)
+# =============================================================================
+
+def _cargar_config_supabase() -> Dict[str, str]:
+    """Lee SUPABASE_URL y CATDIC_CAMPO_TOKEN desde variables de entorno o perfil local (~/.gemini/config/)."""
+    cfg = {
+        "url": os.environ.get("SUPABASE_URL", "").strip().rstrip("/"),
+        "token": os.environ.get("CATDIC_CAMPO_TOKEN", "").strip(),
+    }
+    if cfg["url"] and cfg["token"]:
+        return cfg
+    env_local = Path.home() / ".gemini" / "config" / "supabase_catdic_prueba.env"
+    if env_local.is_file():
+        try:
+            for linea in env_local.read_text(encoding="utf-8").splitlines():
+                linea = linea.strip()
+                if not linea or linea.startswith("#") or "=" not in linea:
+                    continue
+                k, v = linea.split("=", 1)
+                k = k.strip()
+                v = v.strip().strip('"').strip("'")
+                if k == "SUPABASE_URL" and not cfg["url"]:
+                    cfg["url"] = v.rstrip("/")
+                elif k == "CATDIC_CAMPO_TOKEN" and not cfg["token"]:
+                    cfg["token"] = v
+        except OSError:
+            pass
+    return cfg
+
+
+def _tabla_existe(conn, nombre: str) -> bool:
+    try:
+        conn.execute(f"SELECT 1 FROM {nombre} LIMIT 1")
+        return True
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        return False
+
+
+def _serializar_campo(val: Any) -> Any:
+    if hasattr(val, "isoformat"):
+        return val.isoformat()
+    if isinstance(val, (dict, list, int, float, bool)) or val is None:
+        return val
+    return str(val)
+
+
+@router.get("/proyectos/{proyecto_id}/campo-nube")
+def listar_visitas_campo_nube(proyecto_id: str):
+    """Lista las visitas enviadas desde CATDIC-CAMPO v3 (última versión por id_cliente) con su planta marcada."""
+    conn = get_connection()
+    try:
+        if not _tabla_existe(conn, "campo_paquetes_v3"):
+            return {"disponible": False, "paquetes": [], "total_visitas": 0}
+        filas = conn.execute(
+            """SELECT id, id_cliente, version_paquete, proyecto_id, obra, modo,
+                      fecha_visita, nombre_visita, estado_bandeja,
+                      total_elementos, total_fotos, ruta_archivo, recibido_en
+               FROM campo_paquetes_v3
+               WHERE proyecto_id = ?
+               ORDER BY version_paquete DESC, recibido_en DESC""",
+            (proyecto_id,),
+        ).fetchall()
+        por_cliente: Dict[str, Dict[str, Any]] = {}
+        conteo_ver: Dict[str, int] = {}
+        for r in filas:
+            d = {k: _serializar_campo(r[k]) for k in r.keys()}
+            cid = d.get("id_cliente") or d["id"]
+            conteo_ver[cid] = conteo_ver.get(cid, 0) + 1
+            if cid not in por_cliente:
+                por_cliente[cid] = d
+        paquetes = list(por_cliente.values())
+        tiene_plantas = _tabla_existe(conn, "plantas")
+        for p in paquetes:
+            cid = p.get("id_cliente") or p["id"]
+            p["versiones_total"] = conteo_ver.get(cid, 1)
+            p["planta_marcada"] = ""
+            p["planta_nombre"] = ""
+            if tiene_plantas:
+                pl = conn.execute(
+                    """SELECT nombre, storage_path_marcada, storage_path_original
+                       FROM plantas WHERE paquete_v3_id = ? LIMIT 1""",
+                    (p["id"],),
+                ).fetchone()
+                if pl is not None:
+                    p["planta_nombre"] = str(pl["nombre"] or "")
+                    p["planta_marcada"] = str(pl["storage_path_marcada"] or pl["storage_path_original"] or "")
+        paquetes.sort(key=lambda x: (x.get("fecha_visita") or "", x.get("recibido_en") or ""), reverse=True)
+        return {"disponible": True, "paquetes": paquetes, "total_visitas": len(paquetes)}
+    finally:
+        conn.close()
+
+
+@router.get("/proyectos/{proyecto_id}/campo-nube/archivo")
+def leer_archivo_campo_nube(
+    proyecto_id: str,
+    path: str = Query(..., min_length=3),
+    bucket: str = Query("campo-imagenes"),
+):
+    """Proxy autenticado (F2) hacia la Edge Function `leer-archivo-campo` para ver fotos y plantas privadas."""
+    if bucket not in ("campo-imagenes", "gpr-escaneos", "suite-informes") or ".." in path:
+        raise HTTPException(status_code=400, detail="Ruta o bucket no permitidos.")
+    cfg = _cargar_config_supabase()
+    if not cfg["url"] or not cfg["token"]:
+        raise HTTPException(
+            status_code=503,
+            detail="Faltan SUPABASE_URL o CATDIC_CAMPO_TOKEN en el entorno para leer fotos privadas.",
+        )
+    url = f"{cfg['url']}/functions/v1/leer-archivo-campo"
+    try:
+        r = httpx.get(
+            url,
+            params={"bucket": bucket, "path": path.lstrip("/")},
+            headers={"X-CATDIC-Campo-Token": cfg["token"]},
+            timeout=30.0,
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"No se pudo descargar el archivo desde Supabase: {exc}")
+    if r.status_code != 200:
+        raise HTTPException(status_code=r.status_code, detail="Archivo no disponible en Supabase Storage.")
+    media = r.headers.get("content-type", "application/octet-stream")
+    return Response(content=r.content, media_type=media, headers={"Cache-Control": "private, max-age=300"})
+
+
+@router.get("/proyectos/{proyecto_id}/campo-nube/{uid}")
+def detalle_visita_campo_nube(proyecto_id: str, uid: str):
+    """Devuelve planta marcada, puntos de ruta, elementos y fotos de una visita de CATDIC-CAMPO."""
+    paquete_id = uid
+    conn = get_connection()
+    try:
+        if not _tabla_existe(conn, "campo_paquetes_v3"):
+            raise HTTPException(status_code=404, detail="Tabla campo_paquetes_v3 no disponible.")
+        paq = conn.execute(
+            """SELECT id, id_cliente, version_paquete, proyecto_id, obra, modo,
+                      fecha_visita, nombre_visita, estado_bandeja,
+                      total_elementos, total_fotos, ruta_archivo, recibido_en
+               FROM campo_paquetes_v3
+               WHERE id = ? AND proyecto_id = ?""",
+            (paquete_id, proyecto_id),
+        ).fetchone()
+        if paq is None:
+            raise HTTPException(status_code=404, detail="Paquete de campo no encontrado.")
+        paq_dict = {k: _serializar_campo(paq[k]) for k in paq.keys()}
+
+        plantas: List[Dict[str, Any]] = []
+        if _tabla_existe(conn, "plantas"):
+            for r in conn.execute(
+                """SELECT id, nivel, nombre, storage_path_original, storage_path_marcada,
+                          mostrar_linea, ancho_px, alto_px
+                   FROM plantas WHERE paquete_v3_id = ?""",
+                (paquete_id,),
+            ).fetchall():
+                plantas.append({k: _serializar_campo(r[k]) for k in r.keys()})
+
+        ruta_puntos: List[Dict[str, Any]] = []
+        if _tabla_existe(conn, "ruta_puntos"):
+            for r in conn.execute(
+                """SELECT id, id_punto_cliente, orden, coord_x, coord_y, tipo, codigo, ejes, nivel
+                   FROM ruta_puntos WHERE paquete_v3_id = ? ORDER BY orden ASC""",
+                (paquete_id,),
+            ).fetchall():
+                ruta_puntos.append({k: _serializar_campo(r[k]) for k in r.keys()})
+
+        elementos: List[Dict[str, Any]] = []
+        fotos_por_elem: Dict[str, List[Dict[str, Any]]] = {}
+        if _tabla_existe(conn, "elementos_campo"):
+            rows_el = conn.execute(
+                """SELECT id, orden, tipo, codigo, nivel, ejes_texto, scanner_num,
+                          estado, mediciones, dimensiones_json, armado_obra_json,
+                          hallazgos_visuales, descripcion
+                   FROM elementos_campo
+                   WHERE paquete_v3_id = ?
+                   ORDER BY orden ASC""",
+                (paquete_id,),
+            ).fetchall()
+            if rows_el and _tabla_existe(conn, "fotos_elemento"):
+                for fr in conn.execute(
+                    """SELECT f.id, f.elemento_id, f.numero_global, f.orden_en_elemento,
+                              f.nombre_archivo, f.storage_path, f.hora_toma
+                       FROM fotos_elemento f
+                       JOIN elementos_campo e ON e.id = f.elemento_id
+                       WHERE e.paquete_v3_id = ?
+                       ORDER BY f.numero_global ASC, f.orden_en_elemento ASC""",
+                    (paquete_id,),
+                ).fetchall():
+                    fd = {k: _serializar_campo(fr[k]) for k in fr.keys()}
+                    fotos_por_elem.setdefault(str(fd["elemento_id"]), []).append(fd)
+            for r in rows_el:
+                ed = {k: _serializar_campo(r[k]) for k in r.keys()}
+                for jk in ("dimensiones_json", "armado_obra_json", "hallazgos_visuales"):
+                    if isinstance(ed.get(jk), str):
+                        ed[jk] = _parse_json_seguro(ed[jk], {} if jk != "hallazgos_visuales" else [])
+                ed["fotos"] = fotos_por_elem.get(str(ed["id"]), [])
+                elementos.append(ed)
+
+        return {
+            "paquete": paq_dict,
+            "plantas": plantas,
+            "ruta_puntos": ruta_puntos,
+            "elementos": elementos,
+        }
+    finally:
+        conn.close()
+
+
+@router.get("/gpr/visor-estado")
+def estado_visor_gpr_externo():
+    """Detecta si el Visor GPR completo de Steven (app_proceq_visor.py) está activo para embeberlo."""
+    url = os.environ.get("CATDIC_VISOR_GPR_URL", "http://127.0.0.1:8765").strip().rstrip("/")
+    disponible = False
+    version = ""
+    if url:
+        try:
+            r = httpx.get(f"{url}/api/version", timeout=1.5)
+            if r.status_code == 200:
+                disponible = True
+                try:
+                    j = r.json()
+                    version = str(j.get("version") or j.get("app") or "Proceq Visor")
+                except Exception:
+                    version = "Proceq Visor"
+        except Exception:
+            disponible = False
+    return {"disponible": disponible, "url": url, "version": version}
 
 

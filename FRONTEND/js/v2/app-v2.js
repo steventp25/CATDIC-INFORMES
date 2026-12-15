@@ -103,6 +103,16 @@
           estribos: ''
         },
 
+        // Visitas en la nube desde CATDIC-CAMPO v3 (Supabase)
+        campoPaquetes: [],
+        campoPaqSel: null,
+        campoPaqDetalle: null,
+        campoCargando: false,
+
+        // Visor GPR externo completo (app_proceq_visor.py)
+        visorExterno: { disponible: false, url: 'http://127.0.0.1:8765', version: '' },
+        gprVistaModo: 'completo', // 'completo' | 'rapido'
+
         // Modal Bitácora CATDIC-CAMPO (.catdic-visita.json) con previsualización
         modalBitacora: false,
         bitacoraFile: null,
@@ -210,7 +220,7 @@
         if (!this.obraActual) return [];
         var st = this.estadoActual;
         var pct = this.progresoDeObra(this.obraActual);
-        var nVis = this.visitasObra.length;
+        var nVis = this.visitasObra.length + (this.campoPaquetes ? this.campoPaquetes.length : 0);
         var nDud = this.dudasObra.length;
         var nInf = this.informesObra.length;
         var visMeta = nVis + (nDud ? ' · ' + nDud + ' duda' : '');
@@ -497,6 +507,7 @@
         C.api.get('/api/proyectos/' + encodeURIComponent(pid) + '/visor/indice').then(function (idx) {
           self.dudaPlanoIndice = idx || null;
         }).catch(function () { self.dudaPlanoIndice = null; });
+        this.cargarCampoNube(pid);
         this.cargarEstadoIA(pid);
         var ds = this.dudas.filter(function (d) { return d.proyecto_id === pid; });
         this.dudaSelId = ds.length ? ds[0].id : null;
@@ -1139,7 +1150,7 @@
 
       elementosDisenoFiltrados: function () {
         var q = (this.disenoFiltro || '').trim().toLowerCase();
-        var lista = this.elementosObra || [];
+        var lista = this.elementosDiseno || [];
         if (!q) return lista.slice(0, 25);
         return lista.filter(function (e) {
           return (e.id_elemento || '').toLowerCase().indexOf(q) >= 0 ||
@@ -1147,6 +1158,62 @@
             (e.nivel_rango || '').toLowerCase().indexOf(q) >= 0 ||
             (e.ejes || '').toLowerCase().indexOf(q) >= 0;
         }).slice(0, 40);
+      },
+
+      /* -------- Visitas CATDIC-CAMPO (Supabase en vivo) -------- */
+      cargarCampoNube: function (pid) {
+        var self = this;
+        if (!pid) return;
+        this.campoPaquetes = [];
+        this.campoPaqSel = null;
+        this.campoPaqDetalle = null;
+        C.api.get('/api/suite/proyectos/' + encodeURIComponent(pid) + '/campo-nube').then(function (r) {
+          self.campoPaquetes = (r && r.paquetes) || [];
+          if (self.campoPaquetes.length) {
+            if (!self.visitasObra.length) self.visitasSub = 'campo';
+            self.seleccionarPaqueteCampo(self.campoPaquetes[0]);
+          }
+        }).catch(function () { self.campoPaquetes = []; });
+      },
+
+      seleccionarPaqueteCampo: function (paq) {
+        var self = this;
+        if (!this.obraActual || !paq) return;
+        this.campoPaqSel = paq;
+        this.campoPaqDetalle = null;
+        this.campoCargando = true;
+        C.api.get('/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) + '/campo-nube/' + encodeURIComponent(paq.id)).then(function (r) {
+          self.campoCargando = false;
+          self.campoPaqDetalle = r || null;
+        }, function (err) {
+          self.campoCargando = false;
+          self.toast(err.mensaje);
+        });
+      },
+
+      urlArchivoCampoNube: function (path, bucket) {
+        if (!this.obraActual || !path) return '';
+        return '/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) +
+          '/campo-nube/archivo?bucket=' + encodeURIComponent(bucket || 'campo-imagenes') +
+          '&path=' + encodeURIComponent(path);
+      },
+
+      resumenElementoCampo: function (el) {
+        var partes = [];
+        if (el.mediciones) partes.push(el.mediciones);
+        var dims = el.dimensiones_json || {};
+        Object.keys(dims).forEach(function (k) {
+          if (dims[k] !== null && dims[k] !== '') partes.push(k + ': ' + dims[k] + ' m');
+        });
+        var arm = el.armado_obra_json || {};
+        Object.keys(arm).forEach(function (k) {
+          if (arm[k] !== null && arm[k] !== '' && typeof arm[k] !== 'object') partes.push(k + ': ' + arm[k]);
+        });
+        if (Array.isArray(el.hallazgos_visuales) && el.hallazgos_visuales.length) {
+          partes.push('Hallazgos: ' + el.hallazgos_visuales.join(', '));
+        }
+        if (el.descripcion) partes.push(el.descripcion);
+        return partes.join(' · ') || 'Sin notas adicionales';
       },
 
       resumenDatosDiseno: function (el) {
@@ -1163,6 +1230,11 @@
         C.api.get('/api/suite/gpr/catalogo').then(function (r) {
           self.gprCatalogo = r || { disponible: false, proyectos: [], mensaje: '' };
         }).catch(function () {});
+        C.api.get('/api/suite/gpr/visor-estado').then(function (r) {
+          self.visorExterno = r || { disponible: false, url: 'http://127.0.0.1:8765', version: '' };
+          if (!self.visorExterno.disponible) self.gprVistaModo = 'rapido';
+          else self.gprVistaModo = 'completo';
+        }).catch(function () { self.gprVistaModo = 'rapido'; });
       },
 
       abrirScanServidor: function (rel) {
@@ -2016,11 +2088,39 @@
                 </div>
               </div>
 
-              <!-- TAB: VISOR GPR (PROCEQ GP8000 / GP8800) -->
+              <!-- TAB: VISOR GPR (TU VISOR PROCEQ COMPLETO + VISOR RÁPIDO FICHA 5.3) -->
               <div v-if="obraTab === 'gpr'" class="fade-in stack">
                 <div class="card row-between">
                   <div class="row">
                     <span class="tag-type ct-mono" style="background:var(--accent);color:var(--accent-ink)">VISOR GPR · PROCEQ</span>
+                    <button class="btn btn-sm" :class="gprVistaModo === 'completo' ? 'btn-yellow' : 'btn-subtle'" @click="gprVistaModo = 'completo'">
+                      Visor Completo (Proceq)
+                    </button>
+                    <button class="btn btn-sm" :class="gprVistaModo === 'rapido' ? 'btn-yellow' : 'btn-subtle'" @click="gprVistaModo = 'rapido'">
+                      Visor Rápido / Ficha 5.3
+                    </button>
+                  </div>
+                  <div class="row">
+                    <a v-if="visorExterno.disponible" :href="visorExterno.url" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir visor en pestaña ↗</a>
+                    <button class="btn btn-sm btn-subtle" @click="cargarCatalogoGpr">Reconectar visor</button>
+                  </div>
+                </div>
+
+                <!-- MODO 1: VISOR GPR COMPLETO DE STEVEN (app_proceq_visor.py embebido) -->
+                <div v-if="gprVistaModo === 'completo'" class="stack-sm">
+                  <div v-if="visorExterno.disponible" class="card" style="padding:0;overflow:hidden">
+                    <iframe :src="visorExterno.url" style="width:100%;height:780px;border:0;display:block;background:#0f1419" title="Visor GPR Proceq CATDIC"></iframe>
+                  </div>
+                  <div v-else class="card stack-sm" style="padding:28px;text-align:center">
+                    <div style="font-weight:600;font-size:14px">El Visor GPR Proceq ({{ visorExterno.url }}) no está respondiendo ahora</div>
+                    <div class="muted" style="max-width:560px;margin:0 auto">Inicia <code>ABRIR_VISOR_PROCEQ.bat</code> en tu PC (o define <code>CATDIC_VISOR_GPR_URL</code> en la nube) y pulsa <strong>Reconectar visor</strong>, o cambia a <strong>Visor Rápido / Ficha 5.3</strong> arriba.</div>
+                  </div>
+                </div>
+
+                <!-- MODO 2: VISOR RÁPIDO INTEGRADO PARA FICHA 5.3 -->
+                <div v-else class="stack">
+                <div class="card row-between">
+                  <div class="row">
                     <label class="btn btn-yellow btn-sm" style="cursor:pointer">
                       Abrir archivo .csv Proceq
                       <input type="file" accept=".csv" style="display:none" @change="abrirCsvGprLocal" />
@@ -2099,27 +2199,103 @@
                     </tbody>
                   </table>
                 </div>
+                </div>
               </div>
 
-              <!-- TAB: VISITAS (CON SUB-PESTAÑA DUDAS ADENTRO, NUNCA ENCIMA) -->
+              <!-- TAB: VISITAS (CON CATDIC CAMPO EN VIVO + SUB-PESTAÑA DUDAS ADENTRO) -->
               <div v-if="obraTab === 'visitas'" class="fade-in stack">
                 <div class="row-between" style="padding-bottom:10px;border-bottom:1px solid var(--line)">
                   <div class="row">
+                    <button class="tab-btn" :class="{ active: visitasSub === 'campo' }" @click="visitasSub = 'campo'">
+                      CATDIC Campo (Nube) <span class="pill ct-mono" :class="campoPaquetes.length ? 'pill-ok' : ''">{{ campoPaquetes.length }}</span>
+                    </button>
                     <button class="tab-btn" :class="{ active: visitasSub === 'lista' }" @click="visitasSub = 'lista'">
-                      Visitas <span class="tab-meta ct-mono">{{ visitasObra.length }}</span>
+                      Visitas STP <span class="tab-meta ct-mono">{{ visitasObra.length }}</span>
                     </button>
                     <button class="tab-btn" :class="{ active: visitasSub === 'dudas' }" @click="visitasSub = 'dudas'">
                       Dudas <span class="pill ct-mono" :class="dudasObra.length ? 'pill-warn' : ''">{{ dudasObra.length }}</span>
                     </button>
                   </div>
                   <div class="row">
-                    <button class="btn btn-yellow" @click="abrirModalBitacora">+ Subir Bitácora CATDIC Campo (.json)</button>
+                    <button class="btn btn-sm btn-subtle" @click="cargarCampoNube(obraActual.id)">↻ Sincronizar Campo</button>
+                    <button class="btn btn-yellow" @click="abrirModalBitacora">+ Subir Bitácora (.json)</button>
                     <button class="btn" @click="modalSubirVisita = true">+ Subir PDF / fotos</button>
                   </div>
                 </div>
 
-                <!-- Sub-pestaña Lista de Visitas -->
-                <div v-if="visitasSub === 'lista'" class="stack-sm">
+                <!-- Sub-pestaña CATDIC Campo (Supabase en vivo) -->
+                <div v-if="visitasSub === 'campo'" class="stack-sm">
+                  <div v-if="campoPaquetes.length" style="display:grid;grid-template-columns:320px minmax(0,1fr);gap:14px;align-items:start">
+                    <div class="stack-sm" style="max-height:760px;overflow-y:auto;padding-right:4px">
+                      <button v-for="paq in campoPaquetes" :key="paq.id" class="card card-clickable" style="text-align:left;padding:12px" :style="campoPaqSel && campoPaqSel.id === paq.id ? 'border-color:var(--accent);background:var(--accent-soft)' : ''" @click="seleccionarPaqueteCampo(paq)">
+                        <div class="row-between">
+                          <span class="pill ct-mono" :class="paq.modo === 'supervision' ? 'pill-ok' : 'pill-info'">{{ paq.modo || 'campo' }}</span>
+                          <span class="ct-mono muted" style="font-size:11px">v{{ paq.version_paquete }} · {{ fmtFecha(paq.fecha_visita) }}</span>
+                        </div>
+                        <div style="font-weight:700;margin-top:6px">{{ paq.nombre_visita || paq.id_cliente }}</div>
+                        <div class="ct-mono muted" style="font-size:11.5px;margin-top:4px">{{ paq.total_elementos || 0 }} elem. · {{ paq.total_fotos || 0 }} fotos{{ paq.planta_marcada ? ' · Planta ✓' : '' }}</div>
+                      </button>
+                    </div>
+
+                    <div v-if="campoCargando" class="card muted" style="padding:28px;text-align:center">Cargando visita, planta marcada y fotos desde Supabase…</div>
+                    <div v-else-if="campoPaqDetalle" class="stack">
+                      <div class="card row-between">
+                        <div>
+                          <div class="row">
+                            <span class="pill ct-mono pill-ok">{{ campoPaqDetalle.paquete.modo }}</span>
+                            <span class="ct-mono muted">v{{ campoPaqDetalle.paquete.version_paquete }} · {{ fmtFecha(campoPaqDetalle.paquete.fecha_visita) }}</span>
+                          </div>
+                          <h3 class="ct-display" style="margin:6px 0 0;font-size:20px">{{ campoPaqDetalle.paquete.nombre_visita }}</h3>
+                        </div>
+                        <div class="ct-mono muted" style="font-size:12px;text-align:right">
+                          <div><strong>{{ campoPaqDetalle.elementos.length }}</strong> elementos · <strong>{{ campoPaqDetalle.paquete.total_fotos }}</strong> fotos</div>
+                          <div>{{ campoPaqDetalle.ruta_puntos.length }} punto(s) en planta</div>
+                        </div>
+                      </div>
+
+                      <!-- Planta marcada -->
+                      <div v-for="pl in campoPaqDetalle.plantas" :key="pl.id" class="card stack-sm">
+                        <div class="row-between">
+                          <strong class="ct-display" style="font-size:15px">Planta con Ruta Marcada · {{ pl.nombre || pl.nivel || 'Planta' }}</strong>
+                          <a :href="urlArchivoCampoNube(pl.storage_path_marcada || pl.storage_path_original)" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir planta completa ↗</a>
+                        </div>
+                        <img :src="urlArchivoCampoNube(pl.storage_path_marcada || pl.storage_path_original)" style="width:100%;max-height:520px;object-fit:contain;border-radius:8px;border:1px solid var(--line);background:#fff" />
+                      </div>
+
+                      <!-- Tabla de elementos y fotos de campo -->
+                      <div class="card stack-sm">
+                        <strong class="ct-display" style="font-size:15px">Elementos levantados en campo ({{ campoPaqDetalle.elementos.length }})</strong>
+                        <div class="stack-sm" style="max-height:600px;overflow-y:auto">
+                          <div v-for="el in campoPaqDetalle.elementos" :key="el.id" class="card-subtle stack-sm" style="padding:10px">
+                            <div class="row-between">
+                              <div class="row">
+                                <span class="pill ct-mono">#{{ el.orden }}</span>
+                                <strong class="ct-mono">{{ el.codigo || 'Sin código' }}</strong>
+                                <span v-if="el.tipo" class="pill">{{ el.tipo }}</span>
+                                <span v-if="el.nivel" class="ct-mono muted">{{ el.nivel }}</span>
+                                <span v-if="el.ejes_texto" class="ct-mono muted">Ejes: {{ el.ejes_texto }}</span>
+                              </div>
+                              <span v-if="el.scanner_num" class="pill ct-mono" style="background:var(--accent);color:var(--accent-ink)">GPR #{{ el.scanner_num }}</span>
+                            </div>
+                            <div style="font-size:12px">{{ resumenElementoCampo(el) }}</div>
+                            <div v-if="el.fotos && el.fotos.length" class="row" style="flex-wrap:wrap;gap:8px;margin-top:4px">
+                              <a v-for="ft in el.fotos" :key="ft.id" :href="urlArchivoCampoNube(ft.storage_path)" target="_blank" rel="noopener" style="display:block;border:1px solid var(--line);border-radius:6px;overflow:hidden;width:110px">
+                                <img :src="urlArchivoCampoNube(ft.storage_path)" :alt="ft.nombre_archivo" style="width:110px;height:82px;object-fit:cover;display:block" loading="lazy" />
+                                <div class="ct-mono muted" style="font-size:10px;padding:2px 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Foto {{ ft.numero_global || ft.orden_en_elemento }}</div>
+                              </a>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                  <div v-else class="card muted" style="text-align:center;padding:28px">
+                    Aún no hay visitas enviadas desde CATDIC Campo en Supabase para <code>{{ obraActual.id }}</code>. En CATDIC Campo configura <code>proyecto_suite_id = {{ obraActual.id }}</code> y guarda/envía tu visita.
+                  </div>
+                </div>
+
+                <!-- Sub-pestaña Lista de Visitas STP -->
+                <div v-else-if="visitasSub === 'lista'" class="stack-sm">
                   <div v-for="v in visitasObra" :key="v.id" class="card card-clickable row-between" @click="panelDer = { abierto: true, tipo: 'visita', payload: v }">
                     <div class="stack-sm" style="gap:4px">
                       <div class="row">
@@ -2548,9 +2724,9 @@
                   </div>
 
                   <!-- CATÁLOGO ACTUAL DE ELEMENTOS DE DISEÑO -->
-                  <div v-if="elementosObra && elementosObra.length" class="stack-sm" style="margin-top:6px">
+                  <div v-if="elementosDiseno && elementosDiseno.length" class="stack-sm" style="margin-top:6px">
                     <div class="row-between">
-                      <span class="muted" style="font-size:12px">Catálogo de diseño cargado ({{ elementosObra.length }})</span>
+                      <span class="muted" style="font-size:12px">Catálogo de diseño cargado ({{ elementosDiseno.length }})</span>
                       <input v-model="disenoFiltro" class="input" style="max-width:190px;padding:4px 8px;font-size:12px" placeholder="Filtrar ID, tipo o nivel..." />
                     </div>
                     <div style="max-height:200px;overflow-y:auto;display:flex;flex-direction:column;gap:4px">
