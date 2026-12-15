@@ -212,7 +212,7 @@ def test_auditoria_de_la_carga(entorno):
 
 @pytest.mark.parametrize("estropear, texto", [
     (lambda p: p.update(formato="otra-cosa"), "no es un paquete"),
-    (lambda p: p.update(version=3), "versión 3"),
+    (lambda p: p.update(version=4), "versión 4"),
     (lambda p: p.update(elementos=[]), "no trae elementos"),
     (lambda p: p["elementos"][0].update(fotos=[]), "no trae fotos"),
     (lambda p: p["elementos"][1]["fotos"][0].update(numero=1), "repite"),
