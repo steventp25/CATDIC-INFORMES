@@ -199,6 +199,10 @@ POLITICAS = {
 
 def hosts_permitidos() -> set:
     extra = {h.strip().lower() for h in os.environ.get(ENV_HOSTS, "").split(",") if h.strip()}
+    for var_paas in ("RENDER_EXTERNAL_HOSTNAME", "RAILWAY_PUBLIC_DOMAIN"):
+        val = os.environ.get(var_paas, "").strip()
+        if val:
+            extra.add(_nombre_host(val))
     return HOSTS_LOCALES | extra
 
 
