@@ -112,6 +112,8 @@
         // Visor GPR externo completo (app_proceq_visor.py)
         visorExterno: { disponible: false, url: 'http://127.0.0.1:8765', version: '' },
         gprVistaModo: 'completo', // 'completo' | 'rapido'
+        visorEscaneoSel: '',
+        formGprCarpeta: '',
 
         // Modal Bitácora CATDIC-CAMPO (.catdic-visita.json) con previsualización
         modalBitacora: false,
@@ -256,6 +258,18 @@
       gprMarcaSel: function () {
         var sid = this.gprMarcaSelId;
         return this.gprMarcas.find(function (m) { return m.id === sid; }) || null;
+      },
+      visorObraUrl: function () {
+        var st = this.estadoActual || {}, o = this.obraActual || {};
+        var obra = String(st.gpr_carpeta || o.nombre || '').trim();
+        return obra ? this.visorExterno.url + '/?obra=' + encodeURIComponent(obra) : this.visorExterno.url;
+      },
+      visorIframeUrl: function () {
+        var base = this.visorObraUrl;
+        if (this.visorEscaneoSel && base.indexOf('?obra=') >= 0) {
+          return base + '&escaneo=' + encodeURIComponent(this.visorEscaneoSel);
+        }
+        return base;
       },
       cierreAutos: function () {
         if (!this.obraActual) return [];
@@ -453,9 +467,17 @@
 
       cargarEstadoObra: function (pid, forzar) {
         var self = this;
-        if (!forzar && this.estadosObra[pid]) return Promise.resolve(this.estadosObra[pid]);
+        if (!forzar && this.estadosObra[pid]) {
+          if (this.obraActual && this.obraActual.id === pid) {
+            this.formGprCarpeta = String((this.estadosObra[pid] && this.estadosObra[pid].gpr_carpeta) || '');
+          }
+          return Promise.resolve(this.estadosObra[pid]);
+        }
         return C.api.get('/api/suite/proyectos/' + encodeURIComponent(pid) + '/estado').then(function (r) {
           self.estadosObra[pid] = r.estado;
+          if (self.obraActual && self.obraActual.id === pid) {
+            self.formGprCarpeta = String((r.estado && r.estado.gpr_carpeta) || '');
+          }
           return r.estado;
         }).catch(function () { return null; });
       },
@@ -474,6 +496,7 @@
 
       cargarDetalleObra: function (pid) {
         var self = this;
+        this.visorEscaneoSel = '';
         this.cargarEstadoObra(pid, true);
         var p = this.proyectos.find(function (x) { return x.id === pid; });
         if (p) {
@@ -1196,6 +1219,25 @@
         return '/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) +
           '/campo-nube/archivo?bucket=' + encodeURIComponent(bucket || 'campo-imagenes') +
           '&path=' + encodeURIComponent(path);
+      },
+
+      urlVisorEscaneo: function (num) {
+        var base = this.visorObraUrl;
+        if (!num || base.indexOf('?obra=') < 0) return '';
+        return base + '&escaneo=' + encodeURIComponent(String(num).trim());
+      },
+
+      abrirEscaneoEnVisor: function (num) {
+        if (!num) return;
+        this.visorEscaneoSel = String(num).trim();
+        this.gprVistaModo = 'completo';
+        this.cambiarTabObra('gpr');
+      },
+
+      guardarGprCarpeta: function () {
+        var val = String(this.formGprCarpeta || '').trim();
+        this.visorEscaneoSel = '';
+        this.guardarEstadoObra({ gpr_carpeta: val }, val ? ('Visor GPR vinculado a «' + val + '»') : 'Nombre GPR restablecido al nombre de la obra');
       },
 
       resumenElementoCampo: function (el) {
@@ -2101,7 +2143,8 @@
                     </button>
                   </div>
                   <div class="row">
-                    <a v-if="visorExterno.disponible" :href="visorExterno.url" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir visor en pestaña ↗</a>
+                    <span v-if="visorEscaneoSel" class="pill ct-mono pill-ok">Escaneo #{{ visorEscaneoSel }} <button style="margin-left:4px;font-weight:700" title="Ver toda la obra" @click="visorEscaneoSel = ''">×</button></span>
+                    <a v-if="visorExterno.disponible" :href="visorIframeUrl" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir visor en pestaña ↗</a>
                     <button class="btn btn-sm btn-subtle" @click="cargarCatalogoGpr">Reconectar visor</button>
                   </div>
                 </div>
@@ -2109,7 +2152,7 @@
                 <!-- MODO 1: VISOR GPR COMPLETO DE STEVEN (app_proceq_visor.py embebido) -->
                 <div v-if="gprVistaModo === 'completo'" class="stack-sm">
                   <div v-if="visorExterno.disponible" class="card" style="padding:0;overflow:hidden">
-                    <iframe :src="visorExterno.url" style="width:100%;height:780px;border:0;display:block;background:#0f1419" title="Visor GPR Proceq CATDIC"></iframe>
+                    <iframe :src="visorIframeUrl" style="width:100%;height:780px;border:0;display:block;background:#0f1419" title="Visor GPR Proceq CATDIC"></iframe>
                   </div>
                   <div v-else class="card stack-sm" style="padding:28px;text-align:center">
                     <div style="font-weight:600;font-size:14px">El Visor GPR Proceq ({{ visorExterno.url }}) no está respondiendo ahora</div>
@@ -2275,7 +2318,11 @@
                                 <span v-if="el.nivel" class="ct-mono muted">{{ el.nivel }}</span>
                                 <span v-if="el.ejes_texto" class="ct-mono muted">Ejes: {{ el.ejes_texto }}</span>
                               </div>
-                              <span v-if="el.scanner_num" class="pill ct-mono" style="background:var(--accent);color:var(--accent-ink)">GPR #{{ el.scanner_num }}</span>
+                              <div v-if="el.scanner_num" class="row" style="gap:4px">
+                                <button v-if="urlVisorEscaneo(el.scanner_num) && esLevantamiento" class="pill ct-mono" style="background:var(--accent);color:var(--accent-ink);cursor:pointer;border:0" title="Abrir este escaneo en Visor GPR" @click="abrirEscaneoEnVisor(el.scanner_num)">GPR #{{ el.scanner_num }}</button>
+                                <a v-if="urlVisorEscaneo(el.scanner_num)" :href="urlVisorEscaneo(el.scanner_num)" target="_blank" rel="noopener" class="pill ct-mono" :style="esLevantamiento ? '' : 'background:var(--accent);color:var(--accent-ink)'" title="Abrir escaneo en el Visor GPR en pestaña nueva">{{ esLevantamiento ? '↗' : ('GPR #' + el.scanner_num + ' ↗') }}</a>
+                                <span v-else class="pill ct-mono" style="background:var(--accent);color:var(--accent-ink)">GPR #{{ el.scanner_num }}</span>
+                              </div>
                             </div>
                             <div style="font-size:12px">{{ resumenElementoCampo(el) }}</div>
                             <div v-if="el.fotos && el.fotos.length" class="row" style="flex-wrap:wrap;gap:8px;margin-top:4px">
@@ -2766,6 +2813,14 @@
                   </div>
                   <div class="divider"></div>
                   <div class="row-between"><span class="muted">proyecto_suite_id (para CATDIC Campo v3)</span><strong class="ct-mono">{{ obraActual.id }}</strong></div>
+                  <div class="divider"></div>
+                  <div class="stack-sm" style="font-size:12px">
+                    <span class="muted">Nombre del proyecto en Visor GPR (si difiere del nombre de la obra, ej. <code>Portofino</code> o <code>Villa A117-118</code>):</span>
+                    <div class="row">
+                      <input v-model="formGprCarpeta" class="input ct-mono" style="flex:1" :placeholder="obraActual.nombre || 'Nombre en Visor GPR'" @keyup.enter="guardarGprCarpeta" />
+                      <button class="btn btn-yellow btn-sm" @click="guardarGprCarpeta">Guardar GPR</button>
+                    </div>
+                  </div>
                 </section>
 
                 <!-- Ficha Técnica y Licencia VUC -->
