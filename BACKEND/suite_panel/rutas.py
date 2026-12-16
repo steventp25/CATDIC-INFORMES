@@ -5,6 +5,7 @@
 # y Fundación F2 (todas las rutas registradas en identidad/guardia.py).
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -20,7 +21,10 @@ from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 import config
+import informes_nube
 from database import get_connection, usuario_auditoria
+from generators import levantamiento as gen_levantamiento
+from generators import stp_campo as gen_stp_campo
 from identidad.guardia import obras_del_usuario
 from plano.asistido import lector_api
 from sync import paquete_visita
@@ -1114,5 +1118,211 @@ def estado_visor_gpr_externo():
         except Exception:
             disponible = False
     return {"disponible": disponible, "url": url, "version": version}
+
+
+# =============================================================================
+# Generación y descarga de informes PDF en la nube (STP-MIVED y Levantamiento)
+# =============================================================================
+
+class GenerarLevantamientoPayload(BaseModel):
+    paquete_ids: Optional[List[str]] = None
+    titulo: Optional[str] = None
+
+
+class GenerarStpPayload(BaseModel):
+    paquete_v3_id: Optional[str] = None
+    visita_id: Optional[str] = None
+
+
+@router.get("/proyectos/{proyecto_id}/informes-nube/{uid}/pdf")
+def descargar_informe_nube_pdf(proyecto_id: str, uid: str):
+    """Abre inline (o descarga) un informe PDF registrado en `informes_nube` (disco local o Supabase Storage)."""
+    conn = get_connection()
+    try:
+        reg = informes_nube.obtener_informe_nube(conn, uid, proyecto_id=proyecto_id)
+    finally:
+        conn.close()
+    if reg is None:
+        raise HTTPException(status_code=404, detail="Informe no encontrado en esta obra.")
+    pdf_bytes = informes_nube.leer_bytes_informe_nube(reg)
+    if not pdf_bytes:
+        raise HTTPException(status_code=404, detail="El archivo PDF no está disponible en Storage ni en disco.")
+    sp = str(reg.get("storage_path_docx") or reg.get("storage_path_pdf") or "").replace("\\", "/")
+    nombre = sp.split("/")[-1] if sp else f"{reg.get('codigo_informe') or 'informe'}.pdf"
+    if not nombre.lower().endswith(".pdf"):
+        nombre = f"{nombre}.pdf"
+    nombre_seg = re.sub(r'["\r\n]+', "", nombre)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{nombre_seg}"',
+            "Cache-Control": "private, max-age=120",
+        },
+    )
+
+
+@router.post("/proyectos/{proyecto_id}/informes/levantamiento", status_code=201)
+def generar_informe_levantamiento(proyecto_id: str, cuerpo: GenerarLevantamientoPayload):
+    """Genera el Informe PDF de Levantamiento Estructural (HV) desde los datos reales en BD/Supabase."""
+    try:
+        res = gen_levantamiento.generar_informe_levantamiento_pdf(
+            proyecto_id=proyecto_id,
+            paquete_ids=cuerpo.paquete_ids,
+            titulo=cuerpo.titulo,
+            usuario=usuario_auditoria(),
+            subir_nube=True,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error generando informe de levantamiento: {exc}")
+    return {"status": "ok", **res}
+
+
+@router.post("/proyectos/{proyecto_id}/informes/stp", status_code=201)
+def generar_informe_stp(proyecto_id: str, cuerpo: GenerarStpPayload):
+    """Genera el Informe PDF de Supervisión STP-MIVED desde una visita de Campo Nube o Visita BD."""
+    try:
+        res = gen_stp_campo.generar_informe_stp_campo_pdf(
+            proyecto_id=proyecto_id,
+            paquete_v3_id=cuerpo.paquete_v3_id,
+            visita_id=cuerpo.visita_id,
+            usuario=usuario_auditoria(),
+            subir_nube=True,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Error generando informe STP-MIVED: {exc}")
+    return {"status": "ok", **res}
+
+
+@router.post("/proyectos/{proyecto_id}/campo-nube/{uid}/ingestar-stp", status_code=201)
+def ingestar_campo_nube_a_stp(proyecto_id: str, uid: str):
+    """Descarga las fotos de un paquete de `CATDIC Campo (Nube)` y lo ingesta en `visitas` + `elementos_visita`
+    mediante `paquete_visita.ingestar_paquete_v3_supervision` para usar el motor oficial STP-MIVED + Mesa de Dudas."""
+    conn = get_connection()
+    try:
+        _cargar_proyecto(conn, proyecto_id)
+        if not _tabla_existe(conn, "campo_paquetes_v3"):
+            raise HTTPException(status_code=404, detail="Tabla campo_paquetes_v3 no disponible.")
+        paq = conn.execute(
+            """SELECT id, id_cliente, version_paquete, proyecto_id, obra, modo,
+                      fecha_visita, nombre_visita
+               FROM campo_paquetes_v3 WHERE id = ? AND proyecto_id = ?""",
+            (uid, proyecto_id),
+        ).fetchone()
+        if paq is None:
+            raise HTTPException(status_code=404, detail="Paquete de campo no encontrado en esta obra.")
+        paq_d = {k: _serializar_campo(paq[k]) for k in paq.keys()}
+        el_rows = conn.execute(
+            """SELECT id, orden, tipo, codigo, nivel, ejes_texto, ejes_json, scanner_num,
+                      estado, mediciones, dimensiones_json, armado_obra_json, hallazgos_visuales, descripcion
+               FROM elementos_campo WHERE paquete_v3_id = ? ORDER BY orden ASC""",
+            (uid,),
+        ).fetchall() if _tabla_existe(conn, "elementos_campo") else []
+        fotos_por_el: Dict[str, List[Dict[str, Any]]] = {}
+        if el_rows and _tabla_existe(conn, "fotos_elemento"):
+            for fr in conn.execute(
+                """SELECT f.elemento_id, f.numero_global, f.orden_en_elemento, f.storage_path, f.hora_toma
+                   FROM fotos_elemento f
+                   JOIN elementos_campo e ON e.id = f.elemento_id
+                   WHERE e.paquete_v3_id = ?
+                   ORDER BY f.numero_global ASC, f.orden_en_elemento ASC""",
+                (uid,),
+            ).fetchall():
+                fotos_por_el.setdefault(str(fr["elemento_id"]), []).append({k: _serializar_campo(fr[k]) for k in fr.keys()})
+    finally:
+        conn.close()
+
+    if not el_rows:
+        raise HTTPException(status_code=422, detail="El paquete no tiene elementos registrados para ingestar.")
+
+    rutas_storage = [
+        str(f.get("storage_path") or "").strip()
+        for lista in fotos_por_el.values()
+        for f in lista
+        if f.get("storage_path")
+    ]
+    imgs_b = gen_stp_campo.descargar_imagenes_storage(
+        rutas_storage, bucket=informes_nube.BUCKET_CAMPO, max_lado=1200, calidad=78
+    )
+
+    elementos_json = []
+    num_auto = 1
+    for er in el_rows:
+        ed = {k: _serializar_campo(er[k]) for k in er.keys()}
+        ejes_j = _parse_json_seguro(ed.get("ejes_json"), {}) if isinstance(ed.get("ejes_json"), str) else (ed.get("ejes_json") or {})
+        armado_j = _parse_json_seguro(ed.get("armado_obra_json"), {}) if isinstance(ed.get("armado_obra_json"), str) else (ed.get("armado_obra_json") or {})
+        dims_j = _parse_json_seguro(ed.get("dimensiones_json"), {}) if isinstance(ed.get("dimensiones_json"), str) else (ed.get("dimensiones_json") or {})
+        fotos_el = []
+        for f in fotos_por_el.get(str(ed["id"]), []):
+            sp = str(f.get("storage_path") or "").strip()
+            prep = imgs_b.get(sp)
+            if prep is None:
+                continue
+            b64 = base64.b64encode(prep[0]).decode("ascii")
+            fotos_el.append({
+                "numero": num_auto,
+                "hora": str(f.get("hora_toma") or ""),
+                "base64": b64,
+            })
+            num_auto += 1
+        if not fotos_el:
+            continue
+        elementos_json.append({
+            "orden": int(ed.get("orden") or len(elementos_json) + 1),
+            "tipo": str(ed.get("tipo") or ""),
+            "id": str(ed.get("codigo") or ""),
+            "nivel": str(ed.get("nivel") or ""),
+            "ejes": ejes_j if isinstance(ejes_j, dict) else {},
+            "ejes_texto": str(ed.get("ejes_texto") or ""),
+            "estado": str(ed.get("estado") or "Observación"),
+            "mediciones": str(ed.get("mediciones") or ""),
+            "dimensiones": dims_j if isinstance(dims_j, dict) else {},
+            "obra": armado_j if isinstance(armado_j, dict) else {},
+            "descripcion": str(ed.get("descripcion") or ""),
+            "fotos": fotos_el,
+        })
+
+    if not elementos_json:
+        raise HTTPException(status_code=422, detail="No se pudieron descargar fotografías del paquete desde Supabase Storage.")
+
+    paquete_reconstruido = {
+        "formato": paquete_visita.FORMATO,
+        "version": 3,
+        "proyecto_suite_id": proyecto_id,
+        "obra": str(paq_d.get("obra") or proyecto_id),
+        "visita": {
+            "id_cliente": str(paq_d.get("id_cliente") or uid),
+            "modo": "supervision",
+            "nombre": str(paq_d.get("nombre_visita") or f"Visita {uid}"),
+            "fecha": str(paq_d.get("fecha_visita") or date.today().isoformat())[:10],
+            "clase": "Parcial",
+        },
+        "elementos": elementos_json,
+    }
+
+    carpeta = Path(config.obtener_datos_raiz()) / proyecto_id / "campo_paquetes"
+    carpeta.mkdir(parents=True, exist_ok=True)
+    destino = _ruta_sin_sobrescribir(carpeta, f"nube_{uid}.catdic-visita.json")
+    destino.write_text(json.dumps(paquete_reconstruido, ensure_ascii=False), encoding="utf-8")
+
+    try:
+        resultado = paquete_visita.ingestar_paquete_v3_supervision(
+            proyecto_id=proyecto_id,
+            ruta_paquete=destino,
+            usuario=usuario_auditoria(),
+            respaldar=True,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"No se pudo ingestar la visita a STP: {exc}")
+
+    return {"status": "ok", "paquete_id": uid, "resultado": resultado}
 
 
