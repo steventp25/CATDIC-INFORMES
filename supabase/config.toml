@@ -21,3 +21,8 @@ entrypoint = "./functions/leer-archivo-campo/index.ts"
 enabled = true
 verify_jwt = false
 entrypoint = "./functions/subir-informe-suite/index.ts"
+
+[functions.subir-escaneo-gpr]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/subir-escaneo-gpr/index.ts"

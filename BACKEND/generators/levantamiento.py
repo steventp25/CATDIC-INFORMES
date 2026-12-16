@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import unicodedata
 from collections import Counter
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -71,6 +73,51 @@ def _json_seguro(val: Any, defecto: Any) -> Any:
         except ValueError:
             pass
     return defecto
+
+
+def slug_gpr(texto: Any) -> str:
+    """Slug idéntico a gpr/subir_nube.py: minúsculas, sin tildes, separado por guiones."""
+    norm = "".join(
+        c for c in unicodedata.normalize("NFKD", str(texto or ""))
+        if not unicodedata.combining(c)
+    ).lower()
+    return re.sub(r"[^a-z0-9]+", "-", norm).strip("-")
+
+
+def prefijo_ruta_gpr_visita(proyecto_id: str, nombre_visita: Optional[str]) -> str:
+    """Devuelve '<obra>/<visita>/' en formato slug de gpr-escaneos, o '' si falta alguno."""
+    s_proy = slug_gpr(proyecto_id)
+    s_vis = slug_gpr(nombre_visita)
+    if not s_proy or not s_vis:
+        return ""
+    return f"{s_proy}/{s_vis}/"
+
+
+def resolver_escaneos_gpr_elemento(
+    elemento_id: str,
+    scanner_num: Optional[str],
+    prefijo_visita: str,
+    gpr_por_elem: Dict[str, List[Dict[str, Any]]],
+    gpr_por_scanner: Dict[str, List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """
+    Vincula `escaneos_gpr` a un elemento sin cruzar edificios con el mismo número de escáner:
+      1. Primero por `elemento_id` exacto.
+      2. Si falta (p. ej. tras reenvío de Campo que genera una nueva versión de `elementos_campo`),
+         solo acepta filas con igual `scanner_num` cuya `radargrama_img_path` comience por
+         la carpeta de ESA visita (`<obra>/<visita>/`).
+    """
+    por_id = gpr_por_elem.get(str(elemento_id))
+    if por_id:
+        return list(por_id)
+    sc = str(scanner_num or "").strip()
+    if not sc or not prefijo_visita:
+        return []
+    pref_low = prefijo_visita.lower()
+    return [
+        g for g in gpr_por_scanner.get(sc, [])
+        if str(g.get("radargrama_img_path") or "").strip().lstrip("/").lower().startswith(pref_low)
+    ]
 
 
 def _dibujar_marco_hv(page: pymupdf.Page, logo_bytes: Optional[bytes], proyecto_nombre: str, subtitulo: str = "LEVANTAMIENTO ESTRUCTURAL") -> None:
@@ -184,7 +231,7 @@ def _cargar_datos_levantamiento(
         if tiene_gpr:
             for gr in conn.execute(
                 """SELECT id, elemento_id, scanner_num, cara_escaneada, direccion,
-                          radargrama_img_path, cantidad_varillas, espaciamiento_cm,
+                          archivo_gpr_path, radargrama_img_path, cantidad_varillas, espaciamiento_cm,
                           recubrimiento_cm, diametro_est_mm, profundidad_max_cm, notas_tecnicas
                    FROM escaneos_gpr WHERE proyecto_id = ?""",
                 (proyecto_id,),
@@ -217,6 +264,7 @@ def _cargar_datos_levantamiento(
                 ).fetchall():
                     ruta_puntos.append({k: rr[k] for k in rr.keys()})
 
+            prefijo_visita = prefijo_ruta_gpr_visita(proyecto_id, paq.get("nombre_visita"))
             elementos = []
             fotos_por_el: Dict[str, List[Dict[str, Any]]] = {}
             if tiene_elementos:
@@ -243,8 +291,13 @@ def _cargar_datos_levantamiento(
                     ed["dimensiones_json"] = _json_seguro(ed.get("dimensiones_json"), {})
                     ed["hallazgos_visuales"] = _json_seguro(ed.get("hallazgos_visuales"), [])
                     ed["fotos"] = fotos_por_el.get(ed["id"], [])
-                    sc = str(ed.get("scanner_num") or "").strip()
-                    ed["gpr"] = gpr_por_elem.get(ed["id"]) or (gpr_por_scanner.get(sc, []) if sc else [])
+                    ed["gpr"] = resolver_escaneos_gpr_elemento(
+                        ed["id"],
+                        ed.get("scanner_num"),
+                        prefijo_visita,
+                        gpr_por_elem,
+                        gpr_por_scanner,
+                    )
                     elementos.append(ed)
 
             visitas_det.append({

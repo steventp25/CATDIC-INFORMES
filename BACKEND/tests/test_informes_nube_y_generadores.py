@@ -359,3 +359,71 @@ def test_ingestar_campo_nube_a_stp(cliente, monkeypatch):
         vis = conn.execute("SELECT COUNT(*) FROM visitas WHERE proyecto_id = ?", (PID,)).fetchone()[0]
         els = conn.execute("SELECT COUNT(*) FROM elementos_visita").fetchone()[0]
     assert vis == 1 and els == 2
+
+
+def test_levantamiento_no_cruza_escaner_entre_visitas_ni_edificios(cliente, monkeypatch):
+    """Con el mismo número de escáner (#1001) en dos edificios/visitas de la misma obra,
+    levantamiento.py y campo-nube/{uid} solo vinculan por elemento_id o por prefijo '<obra>/<visita>/'."""
+    slug_pid = gen_lev.slug_gpr(PID)
+    with _bd() as conn:
+        # Limpiar gpr_1 del fixture para aislar este escenario
+        conn.execute("DELETE FROM escaneos_gpr")
+        # Segunda visita en la MISMA obra con el MISMO scanner_num '1001'
+        conn.execute(
+            """INSERT INTO campo_paquetes_v3
+               (id, id_cliente, version_paquete, proyecto_id, obra, modo, fecha_visita, nombre_visita, total_elementos, total_fotos)
+               VALUES ('pv3_lev_2', 'cli_lev_2', 1, ?, 'Piloto', 'levantamiento', '2026-12-15', 'Vertical G105-106', 1, 0)""",
+            (PID,),
+        )
+        conn.execute(
+            """INSERT INTO elementos_campo
+               (id, proyecto_id, paquete_v3_id, orden, tipo, codigo, nivel, ejes_texto, scanner_num)
+               VALUES ('el_g105_1', ?, 'pv3_lev_2', 1, 'COLUMNA', 'C105', 'N1', 'B-2', '1001')""",
+            (PID,),
+        )
+        # Escaneo 1001 de G111-112 cuyo elemento_id apunta a una versión vieja (reenvío de Campo)
+        conn.execute(
+            """INSERT INTO escaneos_gpr
+               (id, proyecto_id, elemento_id, scanner_num, archivo_gpr_path, radargrama_img_path, profundidad_max_cm, notas_tecnicas)
+               VALUES
+               ('gpr_g111_1001', ?, 'el_version_vieja', '1001', ?, ?, 45.0, 'Solo pertenece a G111-112'),
+               ('gpr_sin_ruta_1002', ?, NULL, '1002', '', '', 40.0, 'Sin carpeta de visita no debe enlazar')""",
+            (
+                PID,
+                f"{slug_pid}/horizontal-g111-112/1001/ficha.json",
+                f"{slug_pid}/horizontal-g111-112/1001/editado.png",
+                PID,
+            ),
+        )
+        conn.commit()
+
+    datos = gen_lev._cargar_datos_levantamiento(PID)
+    visitas_por_id = {v["paquete"]["id"]: v for v in datos["visitas"]}
+
+    # Horizontal G111-112: el_l1 (1001) sí enlaza por prefijo de visita; el_l2 (1002) sin ruta NO enlaza
+    els_g111 = {e["id"]: e for e in visitas_por_id["pv3_lev_1"]["elementos"]}
+    assert len(els_g111["el_l1"]["gpr"]) == 1
+    assert els_g111["el_l1"]["gpr"][0]["id"] == "gpr_g111_1001"
+    assert els_g111["el_l2"]["gpr"] == []
+
+    # Vertical G105-106: el_g105_1 (1001) JAMÁS debe recibir el radargrama de G111-112
+    els_g105 = {e["id"]: e for e in visitas_por_id["pv3_lev_2"]["elementos"]}
+    assert els_g105["el_g105_1"]["gpr"] == []
+
+    # Endpoint detalle campo-nube/{uid} devuelve rutas editado/original/ficha sin cruzar edificios ni inventar conteos
+    r_g111 = cliente.get(f"/api/suite/proyectos/{PID}/campo-nube/pv3_lev_1")
+    assert r_g111.status_code == 200
+    mapa_g111 = {e["id"]: e for e in r_g111.json()["elementos"]}
+    gpr_ui = mapa_g111["el_l1"]["gpr"]
+    assert gpr_ui is not None
+    assert gpr_ui["tiene_editado"] is True
+    assert gpr_ui["ruta_editado"] == f"{slug_pid}/horizontal-g111-112/1001/editado.png"
+    assert gpr_ui["ruta_original"] == f"{slug_pid}/horizontal-g111-112/1001/original.png"
+    assert gpr_ui["ruta_ficha"] == f"{slug_pid}/horizontal-g111-112/1001/ficha.json"
+    assert "cantidad_varillas" not in gpr_ui
+    assert "diametro_est_mm" not in gpr_ui
+    assert mapa_g111["el_l2"]["gpr"] is None
+
+    r_g105 = cliente.get(f"/api/suite/proyectos/{PID}/campo-nube/pv3_lev_2")
+    assert r_g105.status_code == 200
+    assert r_g105.json()["elementos"][0]["gpr"] is None

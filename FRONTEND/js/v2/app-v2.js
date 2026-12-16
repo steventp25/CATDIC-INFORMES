@@ -120,6 +120,7 @@
         visorVisitaSel: '',
         visorObraCargadaId: '',
         formGprCarpeta: '',
+        gprModal: null, // Radargrama GPR desde Supabase Storage (gpr-escaneos)
 
         // Modal Bitácora CATDIC-CAMPO (.catdic-visita.json) con previsualización
         modalBitacora: false,
@@ -335,6 +336,7 @@
           self.modalEscl = false;
           self.modalSubirVisita = false;
           self.modalCorr = false;
+          self.gprModal = null;
         }
       });
       this.iniciar();
@@ -514,11 +516,13 @@
         if (this.visorObraCargadaId !== pid) {
           this.visorEscaneoSel = '';
           this.visorVisitaSel = '';
+          this.gprModal = null;
           this.informePreview = null;
           this.informeSelStp = '';
           this.informeSelLev = '';
           this.visorObraCargadaId = pid;
         }
+        this.verificarVisorExterno();
         this.cargarEstadoObra(pid, true);
         var p = this.proyectos.find(function (x) { return x.id === pid; });
         if (p) {
@@ -1255,11 +1259,54 @@
 
       abrirEscaneoEnVisor: function (num) {
         if (!num) return;
+        this.gprModal = null;
         this.visorEscaneoSel = String(num).trim();
         var visita = this.campoPaqDetalle && this.campoPaqDetalle.paquete && this.campoPaqDetalle.paquete.nombre_visita;
         this.visorVisitaSel = visita ? String(visita).trim() : '';
         this.gprVistaModo = 'completo';
         this.cambiarTabObra('gpr');
+      },
+
+      abrirModalRadargrama: function (el) {
+        var self = this;
+        if (!el || !el.gpr || !el.gpr.radargrama_img_path || !this.obraActual) return;
+        var g = el.gpr;
+        var visita = (this.campoPaqDetalle && this.campoPaqDetalle.paquete && this.campoPaqDetalle.paquete.nombre_visita) || '';
+        this.gprModal = {
+          scanner_num: el.scanner_num || g.scanner_num || '',
+          codigo: el.codigo || '',
+          tipo: el.tipo || '',
+          nivel: el.nivel || '',
+          ejes_texto: el.ejes_texto || '',
+          visita: visita,
+          gpr: g,
+          modo: g.tiene_editado ? 'editado' : 'original',
+          ficha: null,
+          cargandoFicha: !!g.ruta_ficha,
+          errorImg: false
+        };
+        if (g.ruta_ficha) {
+          var scanId = g.id;
+          C.api.get('/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) + '/campo-nube/archivo', {
+            consulta: { bucket: 'gpr-escaneos', path: g.ruta_ficha }
+          }).then(function (j) {
+            if (self.gprModal && self.gprModal.gpr && self.gprModal.gpr.id === scanId) {
+              self.gprModal.ficha = j || null;
+              self.gprModal.cargandoFicha = false;
+            }
+          }).catch(function () {
+            if (self.gprModal && self.gprModal.gpr && self.gprModal.gpr.id === scanId) {
+              self.gprModal.cargandoFicha = false;
+            }
+          });
+        }
+      },
+
+      rutaImagenModalGpr: function () {
+        if (!this.gprModal || !this.gprModal.gpr) return '';
+        var g = this.gprModal.gpr;
+        if (this.gprModal.modo === 'editado' && g.ruta_editado) return g.ruta_editado;
+        return g.ruta_original || g.radargrama_img_path || '';
       },
 
       guardarGprCarpeta: function () {
@@ -1296,16 +1343,26 @@
       },
 
       /* -------- Visor GPR Proceq -------- */
+      verificarVisorExterno: function () {
+        var self = this;
+        return C.api.get('/api/suite/gpr/visor-estado').then(function (r) {
+          self.visorExterno = r || { disponible: false, url: 'http://127.0.0.1:8765', version: '' };
+          if (!self.visorExterno.disponible) self.gprVistaModo = 'rapido';
+          else self.gprVistaModo = 'completo';
+          return self.visorExterno;
+        }).catch(function () {
+          self.visorExterno = { disponible: false, url: 'http://127.0.0.1:8765', version: '' };
+          self.gprVistaModo = 'rapido';
+          return self.visorExterno;
+        });
+      },
+
       cargarCatalogoGpr: function () {
         var self = this;
         C.api.get('/api/suite/gpr/catalogo').then(function (r) {
           self.gprCatalogo = r || { disponible: false, proyectos: [], mensaje: '' };
         }).catch(function () {});
-        C.api.get('/api/suite/gpr/visor-estado').then(function (r) {
-          self.visorExterno = r || { disponible: false, url: 'http://127.0.0.1:8765', version: '' };
-          if (!self.visorExterno.disponible) self.gprVistaModo = 'rapido';
-          else self.gprVistaModo = 'completo';
-        }).catch(function () { self.gprVistaModo = 'rapido'; });
+        this.verificarVisorExterno();
       },
 
       abrirScanServidor: function (rel) {
@@ -1951,6 +2008,67 @@
           </div>
         </div>
 
+        <!-- Modal Radargrama GPR desde Supabase (gpr-escaneos) -->
+        <div v-if="gprModal" class="modal-backdrop" @click.self="gprModal = null">
+          <div class="modal-box" style="max-width:960px">
+            <div class="modal-header">
+              <div>
+                <div class="row" style="gap:8px;flex-wrap:wrap">
+                  <span class="ct-display" style="font-size:18px">Radargrama GPR #{{ gprModal.scanner_num }}</span>
+                  <span class="pill ct-mono" :class="gprModal.modo === 'editado' ? 'pill-ok' : 'pill-info'">
+                    {{ gprModal.modo === 'editado' ? 'Editado' : 'Original' }}
+                  </span>
+                  <span v-if="gprModal.codigo || gprModal.tipo" class="pill ct-mono">{{ [gprModal.tipo, gprModal.codigo].filter(Boolean).join(' · ') }}</span>
+                </div>
+                <div class="ct-mono muted" style="font-size:11.5px;margin-top:3px">
+                  {{ [gprModal.visita, gprModal.nivel, gprModal.ejes_texto ? ('Ejes: ' + gprModal.ejes_texto) : ''].filter(Boolean).join(' · ') }}
+                </div>
+              </div>
+              <div class="row" style="gap:6px">
+                <template v-if="gprModal.gpr && gprModal.gpr.tiene_editado">
+                  <button class="btn btn-sm" :class="{ 'btn-yellow': gprModal.modo === 'editado' }" @click="gprModal.modo = 'editado'; gprModal.errorImg = false">Editado</button>
+                  <button class="btn btn-sm" :class="{ 'btn-yellow': gprModal.modo === 'original' }" @click="gprModal.modo = 'original'; gprModal.errorImg = false">Original</button>
+                </template>
+                <button class="btn btn-sm" @click="gprModal = null">Cerrar</button>
+              </div>
+            </div>
+            <div class="modal-body stack-sm">
+              <div style="text-align:center;background:#0f1412;border:1px solid var(--line);border-radius:8px;padding:8px;min-height:220px;display:flex;align-items:center;justify-content:center">
+                <img v-if="!gprModal.errorImg" :key="rutaImagenModalGpr()" :src="urlArchivoCampoNube(rutaImagenModalGpr(), 'gpr-escaneos')" :alt="'Radargrama GPR #' + gprModal.scanner_num" style="max-width:100%;max-height:62vh;object-fit:contain;border-radius:4px;display:block" @error="gprModal.errorImg = true" />
+                <div v-else class="muted" style="padding:24px;font-size:13px">No se pudo cargar la imagen <code>{{ rutaImagenModalGpr() }}</code> desde Supabase Storage.</div>
+              </div>
+
+              <div v-if="gprModal.ficha" class="card-subtle" style="font-size:12px">
+                <div class="grid-4" style="gap:8px">
+                  <div v-if="gprModal.ficha.proyecto_gpr"><span class="muted">Proyecto GPR:</span><div class="ct-mono"><strong>{{ gprModal.ficha.proyecto_gpr }}</strong></div></div>
+                  <div v-if="gprModal.ficha.created"><span class="muted">Fecha escaneo:</span><div class="ct-mono">{{ gprModal.ficha.created }}</div></div>
+                  <div v-if="gprModal.ficha.length_m != null"><span class="muted">Longitud:</span><div class="ct-mono">{{ Number(gprModal.ficha.length_m).toFixed(2) }} m</div></div>
+                  <div v-if="gprModal.gpr.profundidad_max_cm != null || gprModal.ficha.max_depth_m != null"><span class="muted">Profundidad máx.:</span><div class="ct-mono">{{ gprModal.gpr.profundidad_max_cm != null ? (gprModal.gpr.profundidad_max_cm + ' cm') : ((Number(gprModal.ficha.max_depth_m) * 100).toFixed(1) + ' cm') }}</div></div>
+                  <div v-if="gprModal.ficha.er != null"><span class="muted">εr:</span><div class="ct-mono">{{ gprModal.ficha.er }}</div></div>
+                  <div v-if="gprModal.ficha.gain != null"><span class="muted">Ganancia:</span><div class="ct-mono">{{ gprModal.ficha.gain }}</div></div>
+                  <div v-if="gprModal.ficha.tgc != null"><span class="muted">TGC:</span><div class="ct-mono">{{ gprModal.ficha.tgc }}</div></div>
+                  <div v-if="gprModal.ficha.sensor"><span class="muted">Equipo:</span><div class="ct-mono">{{ gprModal.ficha.sensor }}</div></div>
+                </div>
+                <div v-if="gprModal.ficha.edicion && (gprModal.ficha.edicion.autor || gprModal.ficha.edicion.guardado)" class="ct-mono muted" style="margin-top:8px;padding-top:6px;border-top:1px solid var(--line);font-size:11px">
+                  Edición: {{ gprModal.ficha.edicion.autor || '—' }}<span v-if="gprModal.ficha.edicion.guardado"> · {{ gprModal.ficha.edicion.guardado }}</span>
+                </div>
+              </div>
+              <div v-else-if="gprModal.cargandoFicha" class="ct-mono muted" style="font-size:11.5px">Cargando ficha técnica del escaneo…</div>
+              <div v-if="gprModal.gpr && gprModal.gpr.notas_tecnicas" class="card-subtle" style="font-size:12px">
+                <strong>Notas técnicas:</strong> {{ gprModal.gpr.notas_tecnicas }}
+              </div>
+
+              <div class="row-between" style="margin-top:4px;flex-wrap:wrap;gap:8px">
+                <a :href="urlArchivoCampoNube(rutaImagenModalGpr(), 'gpr-escaneos')" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir imagen ↗</a>
+                <div class="row" style="gap:6px">
+                  <button v-if="visorExterno.disponible && urlVisorEscaneo(gprModal.scanner_num) && esLevantamiento" class="btn btn-sm btn-yellow" @click="abrirEscaneoEnVisor(gprModal.scanner_num)">Abrir en Visor GPR</button>
+                  <a v-if="visorExterno.disponible && urlVisorEscaneo(gprModal.scanner_num)" :href="urlVisorEscaneo(gprModal.scanner_num)" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Visor en pestaña ↗</a>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- Modal Nueva Corrección -->
         <div v-if="modalCorr" class="modal-backdrop" @click.self="modalCorr = false">
           <div class="modal-box">
@@ -2536,9 +2654,10 @@
                                 <span v-if="el.ejes_texto" class="ct-mono muted">Ejes: {{ el.ejes_texto }}</span>
                               </div>
                               <div v-if="el.scanner_num" class="row" style="gap:4px">
-                                <button v-if="urlVisorEscaneo(el.scanner_num) && esLevantamiento" class="pill ct-mono" style="background:var(--accent);color:var(--accent-ink);cursor:pointer;border:0" title="Abrir este escaneo en Visor GPR" @click="abrirEscaneoEnVisor(el.scanner_num)">GPR #{{ el.scanner_num }}</button>
-                                <a v-if="urlVisorEscaneo(el.scanner_num)" :href="urlVisorEscaneo(el.scanner_num)" target="_blank" rel="noopener" class="pill ct-mono" :style="esLevantamiento ? '' : 'background:var(--accent);color:var(--accent-ink)'" title="Abrir escaneo en el Visor GPR en pestaña nueva">{{ esLevantamiento ? '↗' : ('GPR #' + el.scanner_num + ' ↗') }}</a>
-                                <span v-else class="pill ct-mono" style="background:var(--accent);color:var(--accent-ink)">GPR #{{ el.scanner_num }}</span>
+                                <button v-if="el.gpr && el.gpr.radargrama_img_path" class="pill ct-mono" style="background:var(--accent);color:var(--accent-ink);cursor:pointer;border:0" :title="el.gpr.tiene_editado ? 'Ver radargrama GPR (editado / original)' : 'Ver radargrama GPR'" @click="abrirModalRadargrama(el)">GPR #{{ el.scanner_num }}{{ el.gpr.tiene_editado ? ' · edit.' : '' }}</button>
+                                <button v-else-if="visorExterno.disponible && urlVisorEscaneo(el.scanner_num) && esLevantamiento" class="pill ct-mono" style="background:var(--accent);color:var(--accent-ink);cursor:pointer;border:0" title="Abrir este escaneo en Visor GPR" @click="abrirEscaneoEnVisor(el.scanner_num)">GPR #{{ el.scanner_num }}</button>
+                                <a v-if="visorExterno.disponible && urlVisorEscaneo(el.scanner_num)" :href="urlVisorEscaneo(el.scanner_num)" target="_blank" rel="noopener" class="pill ct-mono" :style="(!(el.gpr && el.gpr.radargrama_img_path) && !esLevantamiento) ? 'background:var(--accent);color:var(--accent-ink)' : ''" title="Abrir escaneo en el Visor GPR local en pestaña nueva">{{ ((el.gpr && el.gpr.radargrama_img_path) || esLevantamiento) ? 'Visor ↗' : ('GPR #' + el.scanner_num + ' ↗') }}</a>
+                                <span v-if="!(el.gpr && el.gpr.radargrama_img_path) && !(visorExterno.disponible && urlVisorEscaneo(el.scanner_num))" class="pill ct-mono muted" title="Escaneo GPR aún no publicado en la nube">GPR #{{ el.scanner_num }}</span>
                               </div>
                             </div>
                             <div style="font-size:12px">{{ resumenElementoCampo(el) }}</div>

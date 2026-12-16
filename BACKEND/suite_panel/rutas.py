@@ -1018,9 +1018,34 @@ def leer_archivo_campo_nube(
     return Response(content=r.content, media_type=media, headers={"Cache-Control": "private, max-age=300"})
 
 
+def _resumen_gpr_para_ui(g: Dict[str, Any]) -> Dict[str, Any]:
+    """Prepara las rutas de radargrama (original / editado / ficha) sin inventar conteos de barras."""
+    img_path = str(g.get("radargrama_img_path") or "").strip().lstrip("/")
+    ficha_path = str(g.get("archivo_gpr_path") or "").strip().lstrip("/")
+    tiene_editado = img_path.lower().endswith("/editado.png")
+    ruta_editado = img_path if tiene_editado else ""
+    if tiene_editado:
+        ruta_original = img_path[:-len("editado.png")] + "original.png"
+    else:
+        ruta_original = img_path
+    return {
+        "id": g.get("id"),
+        "scanner_num": g.get("scanner_num") or "",
+        "radargrama_img_path": img_path,
+        "ruta_original": ruta_original,
+        "ruta_editado": ruta_editado,
+        "tiene_editado": tiene_editado,
+        "ruta_ficha": ficha_path,
+        "cara_escaneada": g.get("cara_escaneada") or "",
+        "direccion": g.get("direccion") or "",
+        "profundidad_max_cm": g.get("profundidad_max_cm"),
+        "notas_tecnicas": g.get("notas_tecnicas") or "",
+    }
+
+
 @router.get("/proyectos/{proyecto_id}/campo-nube/{uid}")
 def detalle_visita_campo_nube(proyecto_id: str, uid: str):
-    """Devuelve planta marcada, puntos de ruta, elementos y fotos de una visita de CATDIC-CAMPO."""
+    """Devuelve planta marcada, puntos de ruta, elementos, fotos y radargramas GPR de una visita de CATDIC-CAMPO."""
     paquete_id = uid
     conn = get_connection()
     try:
@@ -1057,6 +1082,26 @@ def detalle_visita_campo_nube(proyecto_id: str, uid: str):
             ).fetchall():
                 ruta_puntos.append({k: _serializar_campo(r[k]) for k in r.keys()})
 
+        gpr_por_elem: Dict[str, List[Dict[str, Any]]] = {}
+        gpr_por_scanner: Dict[str, List[Dict[str, Any]]] = {}
+        if _tabla_existe(conn, "escaneos_gpr"):
+            for gr in conn.execute(
+                """SELECT id, elemento_id, scanner_num, cara_escaneada, direccion,
+                          archivo_gpr_path, radargrama_img_path, profundidad_max_cm, notas_tecnicas
+                   FROM escaneos_gpr WHERE proyecto_id = ?""",
+                (proyecto_id,),
+            ).fetchall():
+                gd = {k: _serializar_campo(gr[k]) for k in gr.keys()}
+                sc = str(gd.get("scanner_num") or "").strip()
+                if sc:
+                    gpr_por_scanner.setdefault(sc, []).append(gd)
+                if gd.get("elemento_id"):
+                    gpr_por_elem.setdefault(str(gd["elemento_id"]), []).append(gd)
+
+        prefijo_visita = gen_levantamiento.prefijo_ruta_gpr_visita(
+            proyecto_id, paq_dict.get("nombre_visita")
+        )
+
         elementos: List[Dict[str, Any]] = []
         fotos_por_elem: Dict[str, List[Dict[str, Any]]] = {}
         if _tabla_existe(conn, "elementos_campo"):
@@ -1087,6 +1132,15 @@ def detalle_visita_campo_nube(proyecto_id: str, uid: str):
                     if isinstance(ed.get(jk), str):
                         ed[jk] = _parse_json_seguro(ed[jk], {} if jk != "hallazgos_visuales" else [])
                 ed["fotos"] = fotos_por_elem.get(str(ed["id"]), [])
+                coinc = gen_levantamiento.resolver_escaneos_gpr_elemento(
+                    str(ed["id"]),
+                    ed.get("scanner_num"),
+                    prefijo_visita,
+                    gpr_por_elem,
+                    gpr_por_scanner,
+                )
+                elegido = next((c for c in coinc if str(c.get("radargrama_img_path") or "").strip()), None) or (coinc[0] if coinc else None)
+                ed["gpr"] = _resumen_gpr_para_ui(elegido) if elegido else None
                 elementos.append(ed)
 
         return {
