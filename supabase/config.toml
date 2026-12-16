@@ -16,3 +16,8 @@ entrypoint = "./functions/recibir-paquete-v3/index.ts"
 enabled = true
 verify_jwt = false
 entrypoint = "./functions/leer-archivo-campo/index.ts"
+
+[functions.subir-informe-suite]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/subir-informe-suite/index.ts"

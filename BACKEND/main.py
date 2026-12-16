@@ -5,10 +5,11 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+import informes_nube
 import informes_obra
 import procesador_cola
 import regenerar_visita
@@ -237,13 +238,24 @@ def informes_de_la_obra(proyecto_id: str):
 @app.get("/api/informes/archivo")
 def abrir_informe(ruta: str = ""):
     """Abre en el navegador un PDF publicado por el procesador. Solo sirve rutas registradas tal cual en un evento
-    `pdf_generado`: cualquier otra, exista o no el archivo, da 404."""
+    `pdf_generado`: cualquier otra, exista o no el archivo, da 404. Si el disco local efímero ya no tiene el archivo,
+    intenta recuperarlo desde Supabase Storage (`suite-informes`)."""
     if not informes_obra.ruta_registrada(ruta):
         raise HTTPException(status_code=404, detail="Esa ruta no es la de un informe generado por el sistema.")
     archivo = Path(ruta)
-    if not archivo.is_file():
-        raise HTTPException(status_code=404, detail="El archivo de este informe ya no está en la carpeta.")
-    return FileResponse(archivo, media_type="application/pdf", filename=archivo.name, content_disposition_type="inline")
+    if archivo.is_file():
+        return FileResponse(archivo, media_type="application/pdf", filename=archivo.name, content_disposition_type="inline")
+    espejo = informes_obra.buscar_nube_por_ruta(ruta)
+    if espejo and espejo.get("storage_path_pdf"):
+        contenido = informes_nube.descargar_de_storage(informes_nube.BUCKET_INFORMES, espejo["storage_path_pdf"])
+        if contenido:
+            nombre = archivo.name or "informe.pdf"
+            return Response(
+                content=contenido,
+                media_type="application/pdf",
+                headers={"Content-Disposition": f'inline; filename="{nombre}"', "Cache-Control": "private, max-age=120"},
+            )
+    raise HTTPException(status_code=404, detail="El archivo de este informe ya no está en la carpeta.")
 
 
 app.include_router(router_identidad)  # Fundación F2: sesión, usuarios, obras autorizadas y membresías

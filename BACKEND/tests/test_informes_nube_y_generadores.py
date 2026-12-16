@@ -1,0 +1,361 @@
+# BACKEND/tests/test_informes_nube_y_generadores.py
+# Pruebas completas (100% sintéticas y offline) de:
+#   - Persistencia en `informes_nube` y fallback desde Supabase Storage cuando falta disco local (Render)
+#   - Generador PDF de Levantamiento Estructural (HV) con planta, fotos, GPR y esclerometría
+#   - Generador PDF de Supervisión STP-MIVED desde Campo Nube con cruce a `elementos_diseno`
+#   - Puente 1-clic de ingesta Campo Nube -> `visitas` + `elementos_visita`
+from __future__ import annotations
+
+import io
+import json
+import sqlite3
+import uuid
+
+import pymupdf
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+import bd
+import config
+import database
+import informes_nube
+import main
+from generators import levantamiento as gen_lev
+from generators import stp_campo as gen_stp
+
+PID = "obra-informes-test"
+H_MUT = {"X-CATDIC-Peticion": "1", "Origin": "http://testserver"}
+
+
+def _jpeg_sintetico(color=(40, 120, 70), size=(640, 420)) -> bytes:
+    img = Image.new("RGB", size, color)
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+def _bd():
+    conn = bd.conectar(config.obtener_db_path(), 15.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _crear_tablas_campo_sqlite(conn) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS campo_paquetes_v3 (
+            id TEXT PRIMARY KEY,
+            id_cliente TEXT NOT NULL,
+            version_paquete INTEGER NOT NULL DEFAULT 1,
+            proyecto_id TEXT,
+            obra TEXT,
+            modo TEXT NOT NULL,
+            fecha_visita TEXT,
+            nombre_visita TEXT,
+            estado_bandeja TEXT DEFAULT 'sin_procesar',
+            total_elementos INTEGER DEFAULT 0,
+            total_fotos INTEGER DEFAULT 0,
+            ruta_archivo TEXT DEFAULT '',
+            recibido_en TEXT DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS plantas (
+            id TEXT PRIMARY KEY,
+            proyecto_id TEXT NOT NULL,
+            visita_id TEXT,
+            paquete_v3_id TEXT,
+            nivel TEXT DEFAULT '',
+            nombre TEXT DEFAULT '',
+            storage_path_original TEXT DEFAULT '',
+            storage_path_marcada TEXT DEFAULT '',
+            mostrar_linea INTEGER DEFAULT 1,
+            ancho_px INTEGER,
+            alto_px INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS ruta_puntos (
+            id TEXT PRIMARY KEY,
+            proyecto_id TEXT NOT NULL,
+            visita_id TEXT,
+            paquete_v3_id TEXT,
+            planta_id TEXT,
+            elemento_id TEXT,
+            id_punto_cliente TEXT DEFAULT '',
+            orden INTEGER DEFAULT 1,
+            coord_x REAL DEFAULT 0.5,
+            coord_y REAL DEFAULT 0.5,
+            tipo TEXT DEFAULT '',
+            codigo TEXT DEFAULT '',
+            ejes TEXT DEFAULT '',
+            nivel TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS elementos_campo (
+            id TEXT PRIMARY KEY,
+            proyecto_id TEXT NOT NULL,
+            visita_id TEXT,
+            paquete_v3_id TEXT,
+            orden INTEGER DEFAULT 1,
+            tipo TEXT NOT NULL,
+            codigo TEXT DEFAULT '',
+            nivel TEXT DEFAULT '',
+            ejes_texto TEXT DEFAULT '',
+            ejes_json TEXT DEFAULT '{}',
+            scanner_num TEXT DEFAULT '',
+            estado TEXT DEFAULT '',
+            mediciones TEXT DEFAULT '',
+            dimensiones_json TEXT DEFAULT '{}',
+            armado_obra_json TEXT DEFAULT '{}',
+            hallazgos_visuales TEXT DEFAULT '[]',
+            descripcion TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS fotos_elemento (
+            id TEXT PRIMARY KEY,
+            elemento_id TEXT NOT NULL,
+            numero_global INTEGER DEFAULT 1,
+            orden_en_elemento INTEGER DEFAULT 1,
+            nombre_archivo TEXT DEFAULT '',
+            storage_path TEXT DEFAULT '',
+            hora_toma TEXT DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS escaneos_gpr (
+            id TEXT PRIMARY KEY,
+            proyecto_id TEXT NOT NULL,
+            elemento_id TEXT,
+            scanner_num TEXT DEFAULT '',
+            cara_escaneada TEXT DEFAULT '',
+            direccion TEXT DEFAULT '',
+            archivo_gpr_path TEXT DEFAULT '',
+            radargrama_img_path TEXT DEFAULT '',
+            cantidad_varillas INTEGER,
+            espaciamiento_cm REAL,
+            recubrimiento_cm REAL,
+            diametro_est_mm REAL,
+            profundidad_max_cm REAL,
+            notas_tecnicas TEXT DEFAULT ''
+        );
+        """
+    )
+
+
+@pytest.fixture
+def entorno(tmp_path, monkeypatch):
+    (tmp_path / "bd").mkdir()
+    (tmp_path / "datos").mkdir()
+    (tmp_path / "cache").mkdir()
+    (tmp_path / "salida").mkdir()
+    monkeypatch.setenv(config.ENV_DB_PATH, str(tmp_path / "bd" / "prueba.db"))
+    monkeypatch.setenv(config.ENV_DATOS_RAIZ, str(tmp_path / "datos"))
+    monkeypatch.setenv(config.ENV_CACHE_RAIZ, str(tmp_path / "cache"))
+    monkeypatch.setenv(config.ENV_SALIDA_PRUEBAS, str(tmp_path / "salida"))
+    monkeypatch.setenv(config.ENV_DROPBOX_RAIZ, str(tmp_path / "dropbox"))
+    monkeypatch.setenv("SUPABASE_URL", "")
+    monkeypatch.setenv("CATDIC_CAMPO_TOKEN", "")
+    # Evitar leer archivo ~/.gemini/config/supabase_catdic_prueba.env durante pruebas unitarias
+    monkeypatch.setattr(informes_nube, "cargar_config_supabase", lambda: {"url": "", "token": ""})
+
+    database.inicializar_bd()
+    with _bd() as conn:
+        _crear_tablas_campo_sqlite(conn)
+        informes_nube.asegurar_tabla(conn)
+        conn.execute(
+            """INSERT INTO proyectos
+               (id, nombre, tipo, formato_defecto, cliente, provincia, sector, direccion_obra,
+                residente_obra, no_licencia, no_solicitud, actualizado)
+               VALUES (?, ?, 'Levantamiento', 'STP-MIVED', 'Cliente Prueba', 'Samaná', 'Las Terrenas',
+                       'Calle Principal #10', 'Ing. Residente Test', 'LIC-001', 'SOL-001', '2026-12-15')""",
+            (PID, "Proyecto Piloto CATDIC"),
+        )
+        # Diseño sintético para cruce STP
+        conn.execute(
+            """INSERT INTO elementos_diseno
+               (uid, proyecto_id, id_elemento, tipo_elemento, nivel_rango, ejes,
+                hoja_plano_origen, archivo_plano_origen, datos_diseno_json,
+                estado_campos_json, recorte_planta_json, recorte_detalle_json,
+                fuente_json, pendientes_json, actualizado)
+               VALUES ('ed-c1', ?, 'C1', 'COLUMNA', 'N1', 'A-1', 'E-01', 'MANUAL', ?, '{}', '{}', '{}', '{}', '[]', '2026-12-15')""",
+            (PID, json.dumps({"b_m": "0.40", "h_m": "0.40", "fc": "280 kg/cm2", "acero_longitudinal": "8Ø3/4\"", "estribos": "Ø3/8\" @ 0.15"})),
+        )
+        # Paquete de Levantamiento
+        conn.execute(
+            """INSERT INTO campo_paquetes_v3
+               (id, id_cliente, version_paquete, proyecto_id, obra, modo, fecha_visita, nombre_visita, total_elementos, total_fotos)
+               VALUES ('pv3_lev_1', 'cli_lev_1', 1, ?, 'Piloto', 'levantamiento', '2026-12-14', 'Horizontal G111-112', 2, 2)""",
+            (PID,),
+        )
+        conn.execute(
+            """INSERT INTO plantas (id, proyecto_id, paquete_v3_id, nivel, nombre, storage_path_marcada, ancho_px, alto_px)
+               VALUES ('pl_1', ?, 'pv3_lev_1', 'N1', 'Planta Techo', 'PILOTO/planta_marcada.jpg', 800, 600)""",
+            (PID,),
+        )
+        conn.execute(
+            """INSERT INTO elementos_campo
+               (id, proyecto_id, paquete_v3_id, orden, tipo, codigo, nivel, ejes_texto, scanner_num,
+                mediciones, dimensiones_json, hallazgos_visuales, descripcion)
+               VALUES
+               ('el_l1', ?, 'pv3_lev_1', 1, 'VIGA', 'VP7', 'N1', 'A-1/2', '1001', 'b=0.30 m · h=0.50 m', '{"b":0.3,"h":0.5}', '["Fisura capilar"]', 'Barras longitudinales verificadas'),
+               ('el_l2', ?, 'pv3_lev_1', 2, 'LOSA', 'L6', 'N1', 'A-B/1-2', '1002', 'e=0.18 m', '{"espesor":0.18}', '[]', '')""",
+            (PID, PID),
+        )
+        conn.execute(
+            """INSERT INTO fotos_elemento (id, elemento_id, numero_global, orden_en_elemento, nombre_archivo, storage_path, hora_toma)
+               VALUES
+               ('f_l1', 'el_l1', 1, 1, '01.jpg', 'PILOTO/f1.jpg', '10:05'),
+               ('f_l2', 'el_l2', 2, 1, '02.jpg', 'PILOTO/f2.jpg', '10:12')""",
+        )
+        conn.execute(
+            """INSERT INTO escaneos_gpr
+               (id, proyecto_id, elemento_id, scanner_num, cantidad_varillas, espaciamiento_cm, recubrimiento_cm, notas_tecnicas)
+               VALUES ('gpr_1', ?, 'el_l1', '1001', 4, 15.0, 3.8, 'Acero inferior continuo')""",
+            (PID,),
+        )
+
+        # Paquete de Supervisión
+        conn.execute(
+            """INSERT INTO campo_paquetes_v3
+               (id, id_cliente, version_paquete, proyecto_id, obra, modo, fecha_visita, nombre_visita, total_elementos, total_fotos)
+               VALUES ('pv3_stp_1', 'cli_stp_1', 1, ?, 'Piloto', 'supervision', '2026-12-14', 'Columnas N1', 2, 2)""",
+            (PID,),
+        )
+        conn.execute(
+            """INSERT INTO elementos_campo
+               (id, proyecto_id, paquete_v3_id, orden, tipo, codigo, nivel, ejes_texto, ejes_json,
+                estado, mediciones, armado_obra_json, descripcion)
+               VALUES
+               ('el_s1', ?, 'pv3_stp_1', 1, 'COLUMNA', 'C1', 'N1', 'A-1', '{"caso":"cruce","letra_1":"A","num_1":"1"}',
+                'Conforme', '0.32 x 0.32 m sobre acero', '{"fila_stp":"col","textos":{"f":"0.15"},"medidas_acero":{"c":0.32,"d":0.32}}', 'Armado conforme'),
+               ('el_s2', ?, 'pv3_stp_1', 2, 'VIGA', 'VE', 'N1', 'A-1/2', '{"caso":"tramo","letra_1":"A","num_1":"1","num_2":"2"}',
+                'Pendiente', '', '{"fila_stp":"viga","textos":{},"medidas_acero":{}}', 'Inf. Falta 2-1/2"')""",
+            (PID, PID),
+        )
+        conn.execute(
+            """INSERT INTO fotos_elemento (id, elemento_id, numero_global, orden_en_elemento, nombre_archivo, storage_path, hora_toma)
+               VALUES
+               ('f_s1', 'el_s1', 1, 1, '01_c1.jpg', 'PILOTO/s1.jpg', '11:00'),
+               ('f_s2', 'el_s2', 2, 1, '02_ve.jpg', 'PILOTO/s2.jpg', '11:10')""",
+        )
+        conn.commit()
+    return tmp_path
+
+
+@pytest.fixture
+def cliente(entorno):
+    with TestClient(main.app) as c:
+        yield c
+
+
+def _mock_descargar_imgs(rutas, **kwargs):
+    jpg = _jpeg_sintetico()
+    return {str(r): (jpg, 640, 420) for r in rutas if r}
+
+
+def test_generar_levantamiento_pdf_y_abrir_en_suite(cliente, monkeypatch):
+    monkeypatch.setattr(gen_lev, "descargar_imagenes_storage", _mock_descargar_imgs)
+    r = cliente.post(f"/api/suite/proyectos/{PID}/informes/levantamiento", json={}, headers=H_MUT)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["ok"] is True
+    assert body["resumen"]["visitas"] == 1
+    assert body["resumen"]["elementos"] == 2
+    assert body["resumen"]["escaneos_gpr_vinculados"] == 1
+    assert body["resumen"]["paginas"] >= 4
+    inf = body["informe"]
+    assert inf["version"] == 1
+    assert inf["tipo_informe"] == "LEVANTAMIENTO-HV"
+
+    # Debe aparecer en el listado de informes de la obra
+    lista = cliente.get(f"/api/proyectos/{PID}/informes").json()["informes"]
+    assert any(i.get("informe_nube_id") == inf["id"] and i["existe"] is True for i in lista)
+
+    # Debe descargarse como PDF válido y contener texto real + firma en blanco
+    pdf_resp = cliente.get(f"/api/suite/proyectos/{PID}/informes-nube/{inf['id']}/pdf")
+    assert pdf_resp.status_code == 200
+    assert pdf_resp.headers["content-type"].startswith("application/pdf")
+    assert pdf_resp.content.startswith(b"%PDF-")
+
+    doc = pymupdf.open(stream=pdf_resp.content, filetype="pdf")
+    texto = " ".join("\n".join(p.get_text() for p in doc).split())
+    doc.close()
+    assert "Proyecto Piloto CATDIC" in texto
+    assert "VP7" in texto
+    assert "Acero inferior continuo" in texto
+    assert "pendiente de verificar" in texto  # escáner 1002 sin resultado GPR
+    assert "firma en blanco" in texto.lower()
+
+    # Segunda generación incrementa versión sin sobrescribir
+    r2 = cliente.post(f"/api/suite/proyectos/{PID}/informes/levantamiento", json={}, headers=H_MUT)
+    assert r2.status_code == 201
+    assert r2.json()["informe"]["version"] == 2
+
+
+def test_generar_stp_campo_pdf_y_cruce_diseno(cliente, monkeypatch):
+    monkeypatch.setattr(gen_stp, "descargar_imagenes_storage", _mock_descargar_imgs)
+    r = cliente.post(
+        f"/api/suite/proyectos/{PID}/informes/stp",
+        json={"paquete_v3_id": "pv3_stp_1"},
+        headers=H_MUT,
+    )
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["ok"] is True
+    assert body["resumen"]["elementos"] == 2
+    assert body["resumen"]["conformes"] == 1
+    assert body["resumen"]["con_diseno"] == 1
+    assert body["resumen"]["preliminar"] is True  # VE sin diseño y Pendiente
+    inf = body["informe"]
+
+    pdf_resp = cliente.get(f"/api/suite/proyectos/{PID}/informes-nube/{inf['id']}/pdf")
+    assert pdf_resp.status_code == 200 and pdf_resp.content.startswith(b"%PDF-")
+    doc = pymupdf.open(stream=pdf_resp.content, filetype="pdf")
+    texto = "\n".join(p.get_text() for p in doc)
+    doc.close()
+    assert "STP-MIVED" in texto
+    assert "280 kg/cm2" in texto
+    assert 'Inf. Falta 2-1/2"' in texto
+    assert "pendiente de verificar" in texto
+
+
+def test_fallback_storage_cuando_disco_efimero_se_borra(cliente, monkeypatch):
+    pdf_mock = b"%PDF-1.4\n% nube-storage\n"
+    almacen = {}
+
+    def fake_subir(path, data, timeout=60.0):
+        almacen[path] = data
+        return {"subido": True, "storage_path": path, "bytes": len(data)}
+
+    def fake_descargar(bucket, path, timeout=45.0):
+        return almacen.get(path)
+
+    monkeypatch.setattr(informes_nube, "subir_pdf_a_storage", fake_subir)
+    monkeypatch.setattr(informes_nube, "descargar_de_storage", fake_descargar)
+
+    reg = informes_nube.registrar_informe_nube(
+        proyecto_id=PID,
+        tipo_informe="STP-MIVED",
+        codigo_informe="STP-FALLBACK",
+        pdf_bytes=pdf_mock,
+        nombre_archivo="Piloto - STP - Prueba.pdf",
+        subir_nube=True,
+    )
+    assert reg["subido_storage"] is True
+    # Simular reinicio de Render: borrar copia local del disco
+    from pathlib import Path
+    Path(reg["ruta_local"]).unlink()
+    assert not Path(reg["ruta_local"]).exists()
+
+    # La API debe seguir sirviendo el PDF desde Supabase Storage
+    resp = cliente.get(f"/api/suite/proyectos/{PID}/informes-nube/{reg['id']}/pdf")
+    assert resp.status_code == 200
+    assert resp.content == pdf_mock
+
+
+def test_ingestar_campo_nube_a_stp(cliente, monkeypatch):
+    monkeypatch.setattr(gen_stp, "descargar_imagenes_storage", _mock_descargar_imgs)
+    r = cliente.post(f"/api/suite/proyectos/{PID}/campo-nube/pv3_stp_1/ingestar-stp", json={}, headers=H_MUT)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["status"] == "ok"
+    assert body["resultado"].get("visita_id")
+    # Verificar que se creó la visita y sus elementos en BD
+    with _bd() as conn:
+        vis = conn.execute("SELECT COUNT(*) FROM visitas WHERE proyecto_id = ?", (PID,)).fetchone()[0]
+        els = conn.execute("SELECT COUNT(*) FROM elementos_visita").fetchone()[0]
+    assert vis == 1 and els == 2

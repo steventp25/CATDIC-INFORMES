@@ -61,6 +61,10 @@
         estadosObra: {},
         planosObra: [],
         informesObra: [],
+        generandoInforme: '', // '' | 'stp' | 'levantamiento' | 'ingesta'
+        informeSelStp: '',
+        informeSelLev: '',
+        informePreview: null, // { nombre, url, formato }
         elementosDiseno: [],
         elementosCount: null,
         dudaSelId: null,
@@ -510,6 +514,9 @@
         if (this.visorObraCargadaId !== pid) {
           this.visorEscaneoSel = '';
           this.visorVisitaSel = '';
+          this.informePreview = null;
+          this.informeSelStp = '';
+          this.informeSelLev = '';
           this.visorObraCargadaId = pid;
         }
         this.cargarEstadoObra(pid, true);
@@ -1634,6 +1641,114 @@
 
       urlInforme: function (ruta) {
         return (window.CATDIC_API_BASE || '') + '/api/informes/archivo?ruta=' + encodeURIComponent(ruta || '');
+      },
+
+      urlInformeItem: function (inf) {
+        if (!inf) return '';
+        if (inf.informe_nube_id && this.obraActual) {
+          return (window.CATDIC_API_BASE || '') +
+            '/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) +
+            '/informes-nube/' + encodeURIComponent(inf.informe_nube_id) + '/pdf';
+        }
+        if (inf.ruta) return this.urlInforme(inf.ruta);
+        return '';
+      },
+
+      previsualizarInforme: function (inf) {
+        var url = this.urlInformeItem(inf);
+        if (!url) { this.toast('Este PDF no está disponible para vista previa'); return; }
+        this.informePreview = {
+          nombre: inf.nombre || inf.archivo || 'Informe PDF',
+          formato: inf.formato || inf.tipo || 'PDF',
+          url: url
+        };
+      },
+
+      generarInformeLevantamiento: function (paqueteIdOpcional) {
+        var self = this;
+        if (!this.obraActual || this.generandoInforme) return;
+        var pid = this.obraActual.id;
+        var elegido = paqueteIdOpcional || this.informeSelLev || '';
+        var payload = elegido ? { paquete_ids: [elegido] } : {};
+        this.generandoInforme = 'levantamiento';
+        this.toast('Generando PDF de Levantamiento...');
+        C.api.post('/api/suite/proyectos/' + encodeURIComponent(pid) + '/informes/levantamiento', payload).then(function (r) {
+          self.generandoInforme = '';
+          var inf = r && r.informe;
+          var res = (r && r.resumen) || {};
+          self.toast('Informe de Levantamiento generado (' + (res.paginas || '?') + ' págs.)');
+          return C.api.get('/api/proyectos/' + encodeURIComponent(pid) + '/informes').then(function (lr) {
+            self.informesObra = (lr && lr.informes) || [];
+            self.obraTab = 'informes';
+            self.informesSub = 'emitidos';
+            if (inf && inf.id) {
+              self.informePreview = {
+                nombre: inf.nombre || 'Informe Levantamiento.pdf',
+                formato: inf.tipo_informe || 'LEVANTAMIENTO-HV',
+                url: (window.CATDIC_API_BASE || '') + '/api/suite/proyectos/' + encodeURIComponent(pid) + '/informes-nube/' + encodeURIComponent(inf.id) + '/pdf'
+              };
+            }
+          });
+        }, function (err) {
+          self.generandoInforme = '';
+          self.toast(err.mensaje || 'Error generando informe de levantamiento');
+        });
+      },
+
+      generarInformeStp: function (paqueteIdOpcional, visitaIdOpcional) {
+        var self = this;
+        if (!this.obraActual || this.generandoInforme) return;
+        var pid = this.obraActual.id;
+        var payload = {};
+        if (paqueteIdOpcional) {
+          payload.paquete_v3_id = paqueteIdOpcional;
+        } else if (visitaIdOpcional) {
+          payload.visita_id = visitaIdOpcional;
+        } else if (this.informeSelStp) {
+          if (this.informeSelStp.indexOf('paq:') === 0) payload.paquete_v3_id = this.informeSelStp.slice(4);
+          else if (this.informeSelStp.indexOf('vis:') === 0) payload.visita_id = this.informeSelStp.slice(4);
+        }
+        this.generandoInforme = 'stp';
+        this.toast('Generando PDF de Supervisión STP-MIVED...');
+        C.api.post('/api/suite/proyectos/' + encodeURIComponent(pid) + '/informes/stp', payload).then(function (r) {
+          self.generandoInforme = '';
+          var inf = r && r.informe;
+          var res = (r && r.resumen) || {};
+          self.toast('Informe STP-MIVED generado (' + (res.paginas || '?') + ' págs.)');
+          return C.api.get('/api/proyectos/' + encodeURIComponent(pid) + '/informes').then(function (lr) {
+            self.informesObra = (lr && lr.informes) || [];
+            self.obraTab = 'informes';
+            self.informesSub = 'emitidos';
+            if (inf && inf.id) {
+              self.informePreview = {
+                nombre: inf.nombre || 'Informe STP-MIVED.pdf',
+                formato: inf.tipo_informe || 'STP-MIVED',
+                url: (window.CATDIC_API_BASE || '') + '/api/suite/proyectos/' + encodeURIComponent(pid) + '/informes-nube/' + encodeURIComponent(inf.id) + '/pdf'
+              };
+            }
+          });
+        }, function (err) {
+          self.generandoInforme = '';
+          self.toast(err.mensaje || 'Error generando informe STP-MIVED');
+        });
+      },
+
+      ingestarCampoNubeAStp: function (paqueteId) {
+        var self = this;
+        if (!this.obraActual || !paqueteId || this.generandoInforme) return;
+        var pid = this.obraActual.id;
+        this.generandoInforme = 'ingesta';
+        this.toast('Descargando fotos e ingestando visita a Cola STP...');
+        C.api.post('/api/suite/proyectos/' + encodeURIComponent(pid) + '/campo-nube/' + encodeURIComponent(paqueteId) + '/ingestar-stp', {}).then(function (r) {
+          self.generandoInforme = '';
+          self.toast('Visita ingestada en Cola STP y Mesa de Dudas');
+          self.recargarTodo().then(function () {
+            self.visitasSub = 'lista';
+          });
+        }, function (err) {
+          self.generandoInforme = '';
+          self.toast(err.mensaje || 'Error ingestando visita de Campo Nube');
+        });
       }
     },
 
@@ -2379,9 +2494,22 @@
                           </div>
                           <h3 class="ct-display" style="margin:6px 0 0;font-size:20px">{{ campoPaqDetalle.paquete.nombre_visita }}</h3>
                         </div>
-                        <div class="ct-mono muted" style="font-size:12px;text-align:right">
-                          <div><strong>{{ campoPaqDetalle.elementos.length }}</strong> elementos · <strong>{{ campoPaqDetalle.paquete.total_fotos }}</strong> fotos</div>
-                          <div>{{ campoPaqDetalle.ruta_puntos.length }} punto(s) en planta</div>
+                        <div class="stack-sm" style="align-items:flex-end;gap:6px">
+                          <div class="ct-mono muted" style="font-size:12px;text-align:right">
+                            <div><strong>{{ campoPaqDetalle.elementos.length }}</strong> elementos · <strong>{{ campoPaqDetalle.paquete.total_fotos }}</strong> fotos</div>
+                            <div>{{ campoPaqDetalle.ruta_puntos.length }} punto(s) en planta</div>
+                          </div>
+                          <div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end">
+                            <button v-if="campoPaqDetalle.paquete.modo === 'supervision'" class="btn btn-yellow btn-sm" :disabled="!!generandoInforme" @click="generarInformeStp(campoPaqDetalle.paquete.id)">
+                              {{ generandoInforme === 'stp' ? 'Generando STP...' : 'Generar STP (PDF)' }}
+                            </button>
+                            <button v-if="campoPaqDetalle.paquete.modo === 'supervision'" class="btn btn-subtle btn-sm" :disabled="!!generandoInforme" @click="ingestarCampoNubeAStp(campoPaqDetalle.paquete.id)" title="Importar esta visita a Visitas STP y Mesa de Dudas">
+                              {{ generandoInforme === 'ingesta' ? 'Ingestando...' : 'Enviar a Cola STP' }}
+                            </button>
+                            <button v-if="campoPaqDetalle.paquete.modo !== 'supervision'" class="btn btn-yellow btn-sm" :disabled="!!generandoInforme" @click="generarInformeLevantamiento(campoPaqDetalle.paquete.id)">
+                              {{ generandoInforme === 'levantamiento' ? 'Generando PDF...' : 'Generar Levantamiento (PDF)' }}
+                            </button>
+                          </div>
                         </div>
                       </div>
 
@@ -2663,15 +2791,81 @@
                   <button v-if="informesSub === 'correcciones'" class="btn btn-yellow btn-sm" @click="modalCorr = true">+ Registrar corrección</button>
                 </div>
 
-                <div v-if="informesSub === 'emitidos'" class="stack-sm">
-                  <div v-for="(inf, i) in informesObra" :key="i" class="card row-between">
-                    <div>
-                      <div style="font-weight:600">{{ inf.nombre || inf.archivo || 'Informe PDF' }}</div>
-                      <div class="ct-mono muted" style="font-size:12px">{{ inf.tipo || 'STP-MIVED' }} · {{ fmtFecha(inf.fecha) }}</div>
+                <div v-if="informesSub === 'emitidos'" class="stack">
+                  <!-- Barra generadora de informes PDF (Supervisión STP + Levantamiento) -->
+                  <div class="card grid-2" style="gap:14px">
+                    <div class="stack-sm">
+                      <div class="kicker">Supervisión STP-MIVED (PDF)</div>
+                      <div class="muted" style="font-size:12px">Genera informe formato STP-MIVED desde una visita de Campo Nube o Visita STP y guárdalo en Supabase.</div>
+                      <div class="row" style="gap:8px;flex-wrap:wrap">
+                        <select v-model="informeSelStp" class="input" style="flex:1;min-width:170px">
+                          <option value="">Última visita de supervisión disponible</option>
+                          <option v-for="p in campoPaquetes.filter(function (x) { return x.modo === 'supervision'; })" :key="'p-' + p.id" :value="'paq:' + p.id">
+                            [Campo Nube] {{ p.nombre_visita }} ({{ fmtFecha(p.fecha_visita) }})
+                          </option>
+                          <option v-for="v in visitasObra" :key="'v-' + v.id" :value="'vis:' + v.id">
+                            [Visita #{{ v.numero || '—' }}] {{ v.nombre_carpeta }}
+                          </option>
+                        </select>
+                        <button class="btn btn-yellow" :disabled="!!generandoInforme" @click="generarInformeStp()">
+                          {{ generandoInforme === 'stp' ? 'Generando STP...' : 'Generar STP (PDF)' }}
+                        </button>
+                      </div>
                     </div>
-                    <a v-if="inf.ruta" :href="urlInforme(inf.ruta)" target="_blank" rel="noopener" class="btn btn-subtle">Abrir PDF</a>
+
+                    <div class="stack-sm">
+                      <div class="kicker">Levantamiento Estructural HV (PDF)</div>
+                      <div class="muted" style="font-size:12px">Incluye portada, ficha técnica, planta marcada, elementos, fotos de obra y datos GPR/esclerometría.</div>
+                      <div class="row" style="gap:8px;flex-wrap:wrap">
+                        <select v-model="informeSelLev" class="input" style="flex:1;min-width:170px">
+                          <option value="">Todas las visitas de levantamiento ({{ campoPaquetes.filter(function (x) { return x.modo !== 'supervision'; }).length }})</option>
+                          <option v-for="p in campoPaquetes.filter(function (x) { return x.modo !== 'supervision'; })" :key="'l-' + p.id" :value="p.id">
+                            {{ p.nombre_visita }} ({{ p.modo }} · {{ p.total_elementos }} elem.)
+                          </option>
+                        </select>
+                        <button class="btn btn-yellow" :disabled="!!generandoInforme" @click="generarInformeLevantamiento()">
+                          {{ generandoInforme === 'levantamiento' ? 'Generando PDF...' : 'Generar Levantamiento (PDF)' }}
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                  <div v-if="!informesObra.length" class="card muted" style="text-align:center;padding:26px">Aún no se han generado PDFs en esta obra.</div>
+
+                  <!-- Vista previa PDF embebida -->
+                  <div v-if="informePreview" class="card stack-sm">
+                    <div class="row-between">
+                      <div class="row">
+                        <span class="pill ct-mono pill-ok">{{ informePreview.formato }}</span>
+                        <strong>{{ informePreview.nombre }}</strong>
+                      </div>
+                      <div class="row" style="gap:6px">
+                        <a :href="informePreview.url" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir en pestaña ↗</a>
+                        <button class="btn btn-sm" @click="informePreview = null">Cerrar vista</button>
+                      </div>
+                    </div>
+                    <iframe :src="informePreview.url" style="width:100%;height:72vh;border:1px solid var(--line);border-radius:8px;background:#fff"></iframe>
+                  </div>
+
+                  <!-- Listado de informes emitidos -->
+                  <div class="stack-sm">
+                    <div v-for="(inf, i) in informesObra" :key="inf.informe_nube_id || inf.ruta || i" class="card row-between">
+                      <div class="stack-sm" style="gap:4px">
+                        <div class="row" style="flex-wrap:wrap;gap:6px">
+                          <span class="pill ct-mono" :class="inf.con_dudas ? 'pill-warn' : 'pill-ok'">{{ inf.formato || inf.tipo || 'STP-MIVED' }}</span>
+                          <span class="pill ct-mono">v{{ inf.version || 1 }}</span>
+                          <span v-if="inf.storage_path_pdf" class="pill ct-mono" style="background:var(--info-soft);color:var(--info)">Nube ✓</span>
+                          <span v-if="inf.estado && inf.estado !== 'Generado'" class="pill pill-warn">{{ inf.estado }}</span>
+                          <strong style="font-size:14px">{{ inf.nombre || inf.archivo || 'Informe PDF' }}</strong>
+                        </div>
+                        <div class="ct-mono muted" style="font-size:12px">{{ fmtFecha(inf.fecha) }}<span v-if="inf.bytes"> · {{ Math.max(1, Math.round(inf.bytes / 1024)) }} KB</span></div>
+                      </div>
+                      <div class="row" style="gap:6px">
+                        <button v-if="urlInformeItem(inf) && inf.existe !== false" class="btn btn-sm btn-yellow" @click="previsualizarInforme(inf)">Ver aquí</button>
+                        <a v-if="urlInformeItem(inf) && inf.existe !== false" :href="urlInformeItem(inf)" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir PDF ↗</a>
+                        <span v-else class="pill pill-bad">Sin archivo</span>
+                      </div>
+                    </div>
+                    <div v-if="!informesObra.length" class="card muted" style="text-align:center;padding:26px">Aún no se han generado PDFs en esta obra. Usa los botones de arriba para emitir un informe STP-MIVED o de Levantamiento.</div>
+                  </div>
                 </div>
 
                 <div v-else class="stack-sm">

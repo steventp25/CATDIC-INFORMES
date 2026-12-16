@@ -1431,6 +1431,30 @@ class ProcesoVisita:
         _evento(self.trabajo_id, "pdf_generado", {"visita_id": self.visita_id, "formato": archivo["formato"],
                                                   "ruta": str(destino), "con_dudas": con_dudas,
                                                   "bytes": detalle["bytes"]})
+        # Respaldo persistente en Supabase Storage (`suite-informes` + `informes_nube`) cuando está configurado
+        try:
+            import informes_nube as _inf_nube
+            cfg_sb = _inf_nube.cargar_config_supabase()
+            if cfg_sb.get("url") and cfg_sb.get("token"):
+                pid = (self.contexto.get("proyecto") or {}).get("id") if getattr(self, "contexto", None) else None
+                if not pid:
+                    v_row = self._visita()
+                    pid = v_row["proyecto_id"] if v_row is not None else None
+                if pid:
+                    _inf_nube.registrar_informe_nube(
+                        proyecto_id=pid,
+                        tipo_informe=str(archivo.get("formato") or FORMATO_STP),
+                        codigo_informe=destino.stem,
+                        pdf_bytes=destino.read_bytes(),
+                        nombre_archivo=destino.name,
+                        visita_id=self.visita_id,
+                        estado="Con dudas" if con_dudas else "Generado",
+                        ruta_local=destino,
+                        usuario=self.usuario,
+                        subir_nube=True,
+                    )
+        except Exception:
+            pass
         return detalle
 
     def _cerrar(self, visita, resultados: Dict[str, Dict], generado: Dict) -> Dict:
