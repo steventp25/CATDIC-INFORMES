@@ -427,3 +427,91 @@ def test_levantamiento_no_cruza_escaner_entre_visitas_ni_edificios(cliente, monk
     r_g105 = cliente.get(f"/api/suite/proyectos/{PID}/campo-nube/pv3_lev_2")
     assert r_g105.status_code == 200
     assert r_g105.json()["elementos"][0]["gpr"] is None
+
+
+def test_levantamiento_pdf_inserta_radargramas_editado_y_original_y_mantiene_preliminar(cliente, monkeypatch):
+    """El PDF descarga radargramas desde gpr-escaneos (editado si existe; original si no),
+    dibuja 1 elemento por página cuando hay radargrama, no dice 'resultados GPR publicados'
+    y mantiene estado Preliminar mientras falten resultados numéricos o campos de cabecera/elemento."""
+    from generators.pdf_base import preparar_imagen_jpeg
+
+    slug_pid = gen_lev.slug_gpr(PID)
+    ruta_edit = f"{slug_pid}/horizontal-g111-112/1001/editado.png"
+    ruta_orig = f"{slug_pid}/horizontal-g111-112/1002/original.png"
+
+    with _bd() as conn:
+        conn.execute("DELETE FROM escaneos_gpr")
+        # Sin resultados numéricos ni notas técnicas (como los 72 escaneos reales de Portofino)
+        conn.execute(
+            """INSERT INTO escaneos_gpr
+               (id, proyecto_id, elemento_id, scanner_num, archivo_gpr_path, radargrama_img_path, profundidad_max_cm)
+               VALUES
+               ('gpr_e1', ?, 'el_l1', '1001', ?, ?, 99.7),
+               ('gpr_e2', ?, 'el_l2', '1002', ?, ?, 99.8)""",
+            (
+                PID, f"{slug_pid}/horizontal-g111-112/1001/ficha.json", ruta_edit,
+                PID, f"{slug_pid}/horizontal-g111-112/1002/ficha.json", ruta_orig,
+            ),
+        )
+        conn.commit()
+
+    llamadas = []
+
+    def fake_fetch(rutas, bucket=informes_nube.BUCKET_CAMPO, max_lado=1000, calidad=72, **kwargs):
+        llamadas.append((bucket, list(rutas), max_lado, calidad))
+        if bucket == informes_nube.BUCKET_GPR:
+            # Simular PNG RGBA (como original.png de A117-118) pasado por preparar_imagen_jpeg
+            im = Image.new("RGBA", (1600, 960), (20, 40, 60, 128))
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            prep = preparar_imagen_jpeg(buf.getvalue(), max_lado=max_lado, calidad=calidad)
+            assert prep is not None
+            return {str(r): prep for r in rutas if r}
+        jpg = _jpeg_sintetico()
+        return {str(r): (jpg, 640, 420) for r in rutas if r}
+
+    monkeypatch.setattr(gen_lev, "descargar_imagenes_storage", fake_fetch)
+
+    r = cliente.post(f"/api/suite/proyectos/{PID}/informes/levantamiento", json={}, headers=H_MUT)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    inf = body["informe"]
+    res = body["resumen"]
+
+    # Debe haber descargado desde ambos buckets (campo-imagenes y gpr-escaneos)
+    buckets = {b for b, _, _, _ in llamadas}
+    assert informes_nube.BUCKET_CAMPO in buckets
+    assert informes_nube.BUCKET_GPR in buckets
+
+    # Ambos elementos tienen radargrama, ninguno tiene resultados numéricos en BD -> estado sigue Preliminar
+    assert res["escaneos_gpr_campo"] == 2
+    assert res["escaneos_gpr_radargramas"] == 2
+    assert res["escaneos_gpr_resultados"] == 0
+    assert inf["estado"] == "Preliminar"
+
+    pdf_resp = cliente.get(f"/api/suite/proyectos/{PID}/informes-nube/{inf['id']}/pdf")
+    assert pdf_resp.status_code == 200
+    doc = pymupdf.open(stream=pdf_resp.content, filetype="pdf")
+    try:
+        textos_pags = [p.get_text() for p in doc]
+        texto_portada = textos_pags[0]
+        assert "2 con radargrama disponible" in texto_portada
+        assert "resultados GPR publicados" not in texto_portada
+        assert "ENTREGA PRELIMINAR" in texto_portada
+
+        # Cada elemento con radargrama va en su propia página con etiqueta IMAGEN EDITADA / IMAGEN ORIGINAL + imagen embebida
+        pags_ficha_1 = [i for i, t in enumerate(textos_pags) if "FICHA #1" in t]
+        pags_ficha_2 = [i for i, t in enumerate(textos_pags) if "FICHA #2" in t]
+        assert len(pags_ficha_1) == 1 and len(pags_ficha_2) == 1
+        assert pags_ficha_1[0] != pags_ficha_2[0]  # 1 elemento por página cuando hay radargrama
+
+        p1_txt = textos_pags[pags_ficha_1[0]]
+        p2_txt = textos_pags[pags_ficha_2[0]]
+        assert "RADARGRAMA GPR" in p1_txt and "IMAGEN EDITADA" in p1_txt
+        assert "RADARGRAMA GPR" in p2_txt and "IMAGEN ORIGINAL" in p2_txt
+
+        # Cada página de ficha con radargrama debe tener al menos: logo + foto de campo + radargrama (>= 3 imágenes)
+        assert len(doc[pags_ficha_1[0]].get_images()) >= 3
+        assert len(doc[pags_ficha_2[0]].get_images()) >= 3
+    finally:
+        doc.close()
