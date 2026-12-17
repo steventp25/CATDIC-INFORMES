@@ -515,3 +515,112 @@ def test_levantamiento_pdf_inserta_radargramas_editado_y_original_y_mantiene_pre
         assert len(doc[pags_ficha_2[0]].get_images()) >= 3
     finally:
         doc.close()
+
+
+def test_gpr_nube_listar_leer_matriz_npz_y_guardar_edicion(cliente, monkeypatch):
+    """Verifica el flujo completo de Opción A en backend:
+    1. GET /gpr-nube lista escaneos con visita y elemento asociado.
+    2. GET /gpr-nube/{id}/matriz decodifica matriz.npz en Python puro (sin numpy en producción) y devuelve disponible=False si falta.
+    3. POST /gpr-nube/{id}/edicion valida PNG, llama a guardar-edicion-gpr, actualiza radargrama_img_path y no inventa conteos."""
+    import base64
+    import struct
+    import zipfile
+    from suite_panel import rutas as suite_rutas
+
+    slug_pid = gen_lev.slug_gpr(PID)
+    scan_id = "b70efca0-f0c5-48dd-a27d-c3a0d496160f"
+    ruta_base = f"{slug_pid}/horizontal-g111-112/1001"
+    with _bd() as conn:
+        conn.execute("DELETE FROM escaneos_gpr")
+        conn.execute(
+            """INSERT INTO escaneos_gpr
+               (id, proyecto_id, elemento_id, scanner_num, archivo_gpr_path, radargrama_img_path, profundidad_max_cm)
+               VALUES (?, ?, 'el_l1', '1001', ?, ?, 99.7)""",
+            (scan_id, PID, f"{ruta_base}/ficha.json", f"{ruta_base}/original.png"),
+        )
+        conn.commit()
+
+    # 1. Listado gpr-nube
+    r_list = cliente.get(f"/api/suite/proyectos/{PID}/gpr-nube")
+    assert r_list.status_code == 200, r_list.text
+    body_list = r_list.json()
+    assert body_list["total"] == 1
+    sc = body_list["escaneos"][0]
+    assert sc["id"] == scan_id
+    assert sc["tiene_editado"] is False
+    assert sc["ruta_base"] == ruta_base
+    assert sc["visita_nombre"] == "Horizontal G111-112"
+    assert sc["elemento"]["codigo"] == "VP7"
+
+    # 2a. Matriz aún no subida -> disponible=False limpio
+    monkeypatch.setattr(informes_nube, "descargar_de_storage", lambda b, p, timeout=35.0: None)
+    r_m0 = cliente.get(f"/api/suite/proyectos/{PID}/gpr-nube/{scan_id}/matriz")
+    assert r_m0.status_code == 200
+    assert r_m0.json()["disponible"] is False
+
+    # 2b. Construir un .npz válido con arreglos .npy v1.0 float32 (sin depender de numpy)
+    def _npy_f32(shape, vals):
+        hdr = f"{{'descr': '<f4', 'fortran_order': False, 'shape': {shape}, }}".encode("latin-1")
+        pad = (16 - ((10 + len(hdr) + 1) % 16)) % 16
+        hdr_full = hdr + b" " * pad + b"\n"
+        return b"\x93NUMPY\x01\x00" + struct.pack("<H", len(hdr_full)) + hdr_full + struct.pack(f"<{len(vals)}f", *vals)
+
+    npz_buf = io.BytesIO()
+    with zipfile.ZipFile(npz_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("t_ns.npy", _npy_f32((4,), [0.0, 4.0, 8.0, 12.0]))
+        zf.writestr("x_m.npy", _npy_f32((3,), [0.0, 0.2, 0.4]))
+        zf.writestr("A.npy", _npy_f32((4, 3), [0.1 * i for i in range(12)]))
+
+    monkeypatch.setattr(informes_nube, "descargar_de_storage", lambda b, p, timeout=35.0: npz_buf.getvalue())
+    r_m1 = cliente.get(f"/api/suite/proyectos/{PID}/gpr-nube/{scan_id}/matriz")
+    assert r_m1.status_code == 200, r_m1.text
+    jm = r_m1.json()
+    assert jm["disponible"] is True
+    assert jm["filas_original"] == 4 and jm["trazas_original"] == 3
+    assert len(jm["matriz"]) == 4 and len(jm["matriz"][0]) == 3
+
+    # 3. Guardar edición (PNG válido -> actualiza radargrama_img_path, deja conteos en NULL)
+    im = Image.new("RGB", (64, 48), (12, 20, 18))
+    pbuf = io.BytesIO()
+    im.save(pbuf, format="PNG")
+    png_b64 = "data:image/png;base64," + base64.b64encode(pbuf.getvalue()).decode("ascii")
+
+    enviados = []
+
+    def fake_edge(sid, pid, rbase, png_b, ed_doc):
+        enviados.append((sid, pid, rbase, len(png_b), ed_doc))
+        return {"ok": True, "radargrama_img_path": f"{rbase}/editado.png", "edicion_path": f"{rbase}/edicion.json"}
+
+    monkeypatch.setattr(suite_rutas, "_enviar_edicion_gpr_edge", fake_edge)
+
+    r_bad = cliente.post(
+        f"/api/suite/proyectos/{PID}/gpr-nube/{scan_id}/edicion",
+        json={"png_base64": base64.b64encode(b"no-es-png-1234567890").decode("ascii")},
+        headers=H_MUT,
+    )
+    assert r_bad.status_code == 400
+
+    r_ok = cliente.post(
+        f"/api/suite/proyectos/{PID}/gpr-nube/{scan_id}/edicion",
+        json={
+            "png_base64": png_b64,
+            "barras": [{"x_m": 0.155, "z_cm": 9.4, "manual": True}],
+            "params": {"er": 7.2, "gain_db": 0.0},
+            "resumen": {"n": 1, "z_mean": 9.4},
+        },
+        headers=H_MUT,
+    )
+    assert r_ok.status_code == 200, r_ok.text
+    assert r_ok.json()["ok"] is True
+    assert r_ok.json()["ruta_editado"] == f"{ruta_base}/editado.png"
+    assert len(enviados) == 1
+    assert enviados[0][4]["origen"] == "catdic-suite-web"
+
+    with _bd() as conn:
+        row = conn.execute(
+            "SELECT radargrama_img_path, cantidad_varillas, diametro_est_mm FROM escaneos_gpr WHERE id = ?",
+            (scan_id,),
+        ).fetchone()
+    assert row["radargrama_img_path"] == f"{ruta_base}/editado.png"
+    assert row["cantidad_varillas"] is None
+    assert row["diametro_est_mm"] is None

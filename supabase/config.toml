@@ -26,3 +26,8 @@ entrypoint = "./functions/subir-informe-suite/index.ts"
 enabled = true
 verify_jwt = false
 entrypoint = "./functions/subir-escaneo-gpr/index.ts"
+
+[functions.guardar-edicion-gpr]
+enabled = true
+verify_jwt = false
+entrypoint = "./functions/guardar-edicion-gpr/index.ts"
