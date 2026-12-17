@@ -1,5 +1,6 @@
-// Edge Function `subir-escaneo-gpr` — Recibe copias de radargramas GPR (original.png, editado.png opcional y ficha.json)
-// desde gpr/subir_nube.py hacia el bucket privado `gpr-escaneos` y la tabla `public.escaneos_gpr`.
+// Edge Function `subir-escaneo-gpr` — Recibe copias de radargramas GPR (original.png, editado.png opcional,
+// matriz.npz opcional, edicion.json opcional y ficha.json) desde gpr/subir_nube.py hacia el bucket privado
+// `gpr-escaneos` y la tabla `public.escaneos_gpr`.
 // Misma autenticación que `subir-informe-suite` (X-CATDIC-Campo-Token en public.campo_tokens).
 // Repetir un envío actualiza el mismo escaneo (id = scan_id de Proceq) sin pisar columnas de análisis humano.
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
@@ -7,9 +8,12 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 
 const BUCKET = "gpr-escaneos";
 const MAX_PNG_BYTES = 10 * 1024 * 1024;
+const MAX_NPZ_BYTES = 10 * 1024 * 1024;
+const MAX_JSON_BYTES = 1 * 1024 * 1024;
 const UUID_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const RUTA_RE = /^[a-z0-9-]+\/[a-z0-9-]+\/[a-z0-9-]+$/;
 const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+const ZIP_MAGIC = [0x50, 0x4b, 0x03, 0x04];
 
 const resp = (p: Record<string, unknown>, status: number) =>
   new Response(JSON.stringify(p), {
@@ -27,6 +31,34 @@ async function leerPng(f: FormDataEntryValue | null): Promise<Uint8Array | null>
   const b = new Uint8Array(await f.arrayBuffer());
   if (b.byteLength < PNG_MAGIC.length) return null;
   return PNG_MAGIC.every((x, i) => b[i] === x) ? b : null;
+}
+
+async function leerNpz(f: FormDataEntryValue | null): Promise<Uint8Array | null> {
+  if (!(f instanceof File) || f.size === 0 || f.size > MAX_NPZ_BYTES) return null;
+  const b = new Uint8Array(await f.arrayBuffer());
+  if (b.byteLength < ZIP_MAGIC.length) return null;
+  return ZIP_MAGIC.every((x, i) => b[i] === x) ? b : null;
+}
+
+async function leerJsonBytes(f: FormDataEntryValue | null): Promise<Uint8Array | null> {
+  if (f === null) return null;
+  let txt = "";
+  if (f instanceof File) {
+    if (f.size === 0 || f.size > MAX_JSON_BYTES) return null;
+    txt = await f.text();
+  } else if (typeof f === "string") {
+    if (!f.trim() || f.length > MAX_JSON_BYTES) return null;
+    txt = f;
+  } else {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(txt);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return new TextEncoder().encode(JSON.stringify(parsed));
+  } catch {
+    return null;
+  }
 }
 
 Deno.serve(async (req: Request) => {
@@ -81,6 +113,18 @@ Deno.serve(async (req: Request) => {
     return resp({ detail: "PNG no válido o mayor de 10 MB." }, 400);
   }
 
+  const tieneMatriz = form.has("matriz");
+  const matriz = tieneMatriz ? await leerNpz(form.get("matriz")) : null;
+  if (tieneMatriz && !matriz) {
+    return resp({ detail: "Archivo matriz.npz no válido o mayor de 10 MB." }, 400);
+  }
+
+  const tieneEdicion = form.has("edicion");
+  const edicionBytes = tieneEdicion ? await leerJsonBytes(form.get("edicion")) : null;
+  if (tieneEdicion && !edicionBytes) {
+    return resp({ detail: "Archivo edicion.json no válido." }, 400);
+  }
+
   const { data: obra, error: eObra } = await sb
     .from("proyectos")
     .select("id")
@@ -120,6 +164,7 @@ Deno.serve(async (req: Request) => {
       proyecto_gpr: d.proyecto_gpr ?? null,
       carpeta: d.carpeta ?? null,
       visita,
+      tiene_matriz: Boolean(matriz || fichaBase.tiene_matriz),
     }),
   );
 
@@ -128,6 +173,8 @@ Deno.serve(async (req: Request) => {
     ["ficha.json", fichaBytes, "application/json"],
   ];
   if (editado) subir.push(["editado.png", editado, "image/png"]);
+  if (matriz) subir.push(["matriz.npz", matriz, "application/octet-stream"]);
+  if (edicionBytes) subir.push(["edicion.json", edicionBytes, "application/json"]);
 
   for (const [nombre, bytes, contentType] of subir) {
     const { error } = await sb.storage.from(BUCKET).upload(`${ruta}/${nombre}`, bytes, {
@@ -154,5 +201,5 @@ Deno.serve(async (req: Request) => {
   );
   if (eUpsert) return resp({ detail: eUpsert.message }, 500);
 
-  return resp({ ok: true, id, elemento_id: elemento, ruta }, 200);
+  return resp({ ok: true, id, elemento_id: elemento, ruta, tiene_matriz: Boolean(matriz) }, 200);
 });

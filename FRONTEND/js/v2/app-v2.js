@@ -113,14 +113,31 @@
         campoPaqDetalle: null,
         campoCargando: false,
 
-        // Visor GPR externo completo (app_proceq_visor.py)
+        // Visor GPR externo completo (app_proceq_visor.py) y Editor GPR Nube (Supabase)
         visorExterno: { disponible: false, url: 'http://127.0.0.1:8765', version: '' },
-        gprVistaModo: 'completo', // 'completo' | 'rapido'
+        gprVistaModo: 'nube', // 'nube' | 'completo' | 'rapido'
         visorEscaneoSel: '',
         visorVisitaSel: '',
         visorObraCargadaId: '',
         formGprCarpeta: '',
         gprModal: null, // Radargrama GPR desde Supabase Storage (gpr-escaneos)
+        gprNubeEscaneos: [],
+        gprNubeVisitas: [],
+        gprNubeVisitaFiltro: '',
+        gprNubeFiltro: '',
+        gprNubeCargando: false,
+        gprNubeSel: null,
+        gprNubeSubModo: 'editar', // 'editar' | 'editado' | 'original'
+        gprNubeFicha: null,
+        gprNubeMatriz: null,
+        gprNubeUsarMatriz: false,
+        gprNubeImgOrig: null,
+        gprNubeGeo: null,
+        gprNubeBarras: [],
+        gprNubeBarraSelId: null,
+        gprNubeOpts: { er: 7.2, gainDb: 0, tgc: 1.8, noiseFilter: true, paleta: 'proceq', brillo: 100, contraste: 100 },
+        gprNubeGuardando: false,
+        gprNubeCacheBuster: 0,
 
         // Modal Bitácora CATDIC-CAMPO (.catdic-visita.json) con previsualización
         modalBitacora: false,
@@ -240,9 +257,10 @@
         if (this.esLevantamiento) {
           var nPts = st && st.esclerometria ? (st.esclerometria.puntos || []).length : 0;
           var nGpr = st ? (st.gpr_confirmados || []).length : 0;
+          var nNube = this.gprNubeEscaneos ? this.gprNubeEscaneos.length : 0;
           return [
             ['progreso', 'Progreso', pct + '%'],
-            ['gpr', 'Visor GPR', nGpr ? (nGpr + ' conf.') : 'Proceq'],
+            ['gpr', 'Visor GPR', nNube ? (nNube + ' esc.') : (nGpr ? (nGpr + ' conf.') : 'Proceq')],
             ['visitas', 'Visitas y Campo', visMeta],
             ['escl', 'Esclerometría', nPts + ' pts'],
             ['informes', 'Informes', String(nInf)],
@@ -269,6 +287,25 @@
       gprMarcaSel: function () {
         var sid = this.gprMarcaSelId;
         return this.gprMarcas.find(function (m) { return m.id === sid; }) || null;
+      },
+      gprNubeFiltrados: function () {
+        var vis = this.gprNubeVisitaFiltro || '';
+        var q = (this.gprNubeFiltro || '').trim().toLowerCase();
+        return (this.gprNubeEscaneos || []).filter(function (sc) {
+          if (vis && sc.visita_nombre !== vis) return false;
+          if (!q) return true;
+          var el = sc.elemento || {};
+          var txt = [sc.scanner_num, sc.visita_nombre, el.codigo, el.tipo, el.nivel, el.ejes_texto].join(' ').toLowerCase();
+          return txt.indexOf(q) >= 0;
+        });
+      },
+      gprNubeCalculo: function () {
+        var f = this.gprNubeFicha || {};
+        var longM = Number(f.length_m);
+        if ((!isFinite(longM) || longM <= 0) && this.gprNubeGeo && this.gprNubeGeo.xSpan) {
+          longM = this.gprNubeGeo.xSpan;
+        }
+        return C.visorGpr.calcularBarrasOrdenadas(this.gprNubeBarras, longM);
       },
       visorObraUrl: function () {
         var st = this.estadoActual || {}, o = this.obraActual || {};
@@ -345,6 +382,10 @@
     methods: {
       fmtFecha: fmtFecha,
       pillClase: pillClase,
+      fmtNum: function (v, dec) {
+        if (v == null || v === '' || !isFinite(Number(v))) return '—';
+        return Number(v).toFixed(dec == null ? 2 : dec);
+      },
 
       toast: function (msg) {
         var self = this;
@@ -443,7 +484,13 @@
         }
         if (tab === 'gpr') {
           this.cargarCatalogoGpr();
-          this.$nextTick(this.dibujarGpr);
+          if (this.obraActual && !this.gprNubeEscaneos.length) {
+            this.cargarGprNube(this.obraActual.id);
+          }
+          this.$nextTick(function () {
+            this.dibujarGpr();
+            this.dibujarEditorGprNube();
+          }.bind(this));
         }
       },
 
@@ -517,12 +564,21 @@
           this.visorEscaneoSel = '';
           this.visorVisitaSel = '';
           this.gprModal = null;
+          this.gprNubeEscaneos = [];
+          this.gprNubeVisitas = [];
+          this.gprNubeVisitaFiltro = '';
+          this.gprNubeFiltro = '';
+          this.gprNubeSel = null;
+          this.gprNubeFicha = null;
+          this.gprNubeMatriz = null;
+          this.gprNubeBarras = [];
           this.informePreview = null;
           this.informeSelStp = '';
           this.informeSelLev = '';
           this.visorObraCargadaId = pid;
         }
         this.verificarVisorExterno();
+        this.cargarGprNube(pid);
         this.cargarEstadoObra(pid, true);
         var p = this.proyectos.find(function (x) { return x.id === pid; });
         if (p) {
@@ -1239,11 +1295,13 @@
         });
       },
 
-      urlArchivoCampoNube: function (path, bucket) {
+      urlArchivoCampoNube: function (path, bucket, bust) {
         if (!this.obraActual || !path) return '';
-        return '/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) +
+        var u = '/api/suite/proyectos/' + encodeURIComponent(this.obraActual.id) +
           '/campo-nube/archivo?bucket=' + encodeURIComponent(bucket || 'campo-imagenes') +
           '&path=' + encodeURIComponent(path);
+        if (bust && this.gprNubeCacheBuster) u += '&_v=' + this.gprNubeCacheBuster;
+        return u;
       },
 
       urlVisorEscaneo: function (num) {
@@ -1342,19 +1400,257 @@
         return keys.slice(0, 4).map(function (k) { return k + ': ' + d[k]; }).join(' · ');
       },
 
-      /* -------- Visor GPR Proceq -------- */
+      /* -------- Visor GPR Proceq (Local + Editor Nube Supabase) -------- */
       verificarVisorExterno: function () {
         var self = this;
         return C.api.get('/api/suite/gpr/visor-estado').then(function (r) {
           self.visorExterno = r || { disponible: false, url: 'http://127.0.0.1:8765', version: '' };
-          if (!self.visorExterno.disponible) self.gprVistaModo = 'rapido';
-          else self.gprVistaModo = 'completo';
+          if (!self.visorExterno.disponible && self.gprVistaModo === 'completo') {
+            self.gprVistaModo = 'nube';
+          }
           return self.visorExterno;
         }).catch(function () {
           self.visorExterno = { disponible: false, url: 'http://127.0.0.1:8765', version: '' };
-          self.gprVistaModo = 'rapido';
+          if (self.gprVistaModo === 'completo') self.gprVistaModo = 'nube';
           return self.visorExterno;
         });
+      },
+
+      cargarGprNube: function (pid, scanIdObjetivo) {
+        var self = this;
+        if (!pid) return Promise.resolve();
+        this.gprNubeCargando = true;
+        return C.api.get('/api/suite/proyectos/' + encodeURIComponent(pid) + '/gpr-nube').then(function (r) {
+          self.gprNubeCargando = false;
+          self.gprNubeEscaneos = (r && r.escaneos) || [];
+          self.gprNubeVisitas = (r && r.visitas) || [];
+          if (!self.gprNubeEscaneos.length) {
+            self.gprNubeSel = null;
+            return;
+          }
+          var obj = null;
+          if (scanIdObjetivo) {
+            obj = self.gprNubeEscaneos.find(function (x) { return x.id === scanIdObjetivo; }) || null;
+          }
+          if (!obj && self.gprNubeSel) {
+            obj = self.gprNubeEscaneos.find(function (x) { return x.id === self.gprNubeSel.id; }) || null;
+          }
+          if (!obj) obj = self.gprNubeEscaneos[0];
+          if (obj && (!self.gprNubeSel || self.gprNubeSel.id !== obj.id || scanIdObjetivo)) {
+            self.seleccionarEscaneoGprNube(obj);
+          }
+        }).catch(function () {
+          self.gprNubeCargando = false;
+          self.gprNubeEscaneos = [];
+          self.gprNubeVisitas = [];
+        });
+      },
+
+      seleccionarEscaneoGprNube: function (sc) {
+        var self = this;
+        if (!sc || !this.obraActual) return;
+        var pid = this.obraActual.id;
+        var scanId = sc.id;
+        this.gprNubeSel = sc;
+        this.gprNubeSubModo = 'editar';
+        this.gprNubeFicha = null;
+        this.gprNubeMatriz = null;
+        this.gprNubeUsarMatriz = false;
+        this.gprNubeImgOrig = null;
+        this.gprNubeGeo = null;
+        this.gprNubeBarras = [];
+        this.gprNubeBarraSelId = null;
+        this.gprNubeOpts = { er: 7.2, gainDb: 0, tgc: 1.8, noiseFilter: true, paleta: 'proceq', brillo: 100, contraste: 100 };
+
+        // 1. Cargar imagen original.png (mismo origen vía proxy autenticado -> sin taint en Canvas)
+        if (sc.ruta_original) {
+          var img = new Image();
+          img.onload = function () {
+            if (self.gprNubeSel && self.gprNubeSel.id === scanId) {
+              self.gprNubeImgOrig = img;
+              self.$nextTick(self.dibujarEditorGprNube);
+            }
+          };
+          img.src = this.urlArchivoCampoNube(sc.ruta_original, 'gpr-escaneos', true);
+        }
+
+        // 2. Cargar ficha.json
+        if (sc.ruta_ficha) {
+          C.api.get('/api/suite/proyectos/' + encodeURIComponent(pid) + '/campo-nube/archivo', {
+            consulta: { bucket: 'gpr-escaneos', path: sc.ruta_ficha }
+          }).then(function (f) {
+            if (!self.gprNubeSel || self.gprNubeSel.id !== scanId || !f) return;
+            self.gprNubeFicha = f;
+            if (isFinite(Number(f.er)) && Number(f.er) > 1) self.gprNubeOpts.er = Number(Number(f.er).toFixed(2));
+            if (isFinite(Number(f.gain))) self.gprNubeOpts.gainDb = Number(Number(f.gain).toFixed(1));
+            if (isFinite(Number(f.tgc))) self.gprNubeOpts.tgc = Number(Number(f.tgc).toFixed(2));
+            self.$nextTick(self.dibujarEditorGprNube);
+          }).catch(function () {});
+        }
+
+        // 3. Cargar edicion.json previa si existe (barras ya marcadas en web o Dropbox)
+        if (sc.ruta_edicion) {
+          C.api.get('/api/suite/proyectos/' + encodeURIComponent(pid) + '/campo-nube/archivo', {
+            consulta: { bucket: 'gpr-escaneos', path: sc.ruta_edicion }
+          }).then(function (ed) {
+            if (!self.gprNubeSel || self.gprNubeSel.id !== scanId || !ed) return;
+            if (Array.isArray(ed.barras)) {
+              self.gprNubeBarras = ed.barras.map(function (b, idx) {
+                return {
+                  id: b.id || ('bar_' + (idx + 1) + '_' + Date.now()),
+                  x_m: Number(b.x_m) || 0,
+                  z_cm: Number(b.z_cm) || 0,
+                  manual: b.manual !== false,
+                  nota: b.nota || ''
+                };
+              });
+            }
+            if (ed.params && typeof ed.params === 'object') {
+              if (isFinite(Number(ed.params.er)) && Number(ed.params.er) > 1) self.gprNubeOpts.er = Number(ed.params.er);
+              if (isFinite(Number(ed.params.gain_db))) self.gprNubeOpts.gainDb = Number(ed.params.gain_db);
+              if (isFinite(Number(ed.params.tgc_db_ns))) self.gprNubeOpts.tgc = Number(ed.params.tgc_db_ns);
+              if (ed.params.brillo != null) self.gprNubeOpts.brillo = Number(ed.params.brillo);
+              if (ed.params.contraste != null) self.gprNubeOpts.contraste = Number(ed.params.contraste);
+            }
+            self.$nextTick(self.dibujarEditorGprNube);
+          }).catch(function () {});
+        }
+
+        // 4. Cargar matriz.npz si está publicada en Supabase (habilita εr/Gain/TGC en tiempo real)
+        C.api.get('/api/suite/proyectos/' + encodeURIComponent(pid) + '/gpr-nube/' + encodeURIComponent(scanId) + '/matriz').then(function (m) {
+          if (!self.gprNubeSel || self.gprNubeSel.id !== scanId) return;
+          if (m && m.disponible && Array.isArray(m.matriz)) {
+            self.gprNubeMatriz = m;
+            self.gprNubeUsarMatriz = true;
+            self.$nextTick(self.dibujarEditorGprNube);
+          }
+        }).catch(function () {});
+
+        this.$nextTick(this.dibujarEditorGprNube);
+      },
+
+      dibujarEditorGprNube: function () {
+        var canvas = document.getElementById('gprNubeCanvasV2');
+        if (!canvas || !this.gprNubeSel) return;
+        this.gprNubeGeo = C.visorGpr.renderEditorNube(canvas, {
+          imgOriginal: this.gprNubeImgOrig,
+          matrizScan: this.gprNubeMatriz,
+          usarMatriz: this.gprNubeUsarMatriz,
+          ficha: this.gprNubeFicha,
+          profundidadMaxCm: this.gprNubeSel.profundidad_max_cm,
+          opts: this.gprNubeOpts,
+          barras: this.gprNubeBarras,
+          barraSelId: this.gprNubeBarraSelId
+        });
+      },
+
+      clicEditorGprNube: function (ev) {
+        if (!this.gprNubeGeo || !this.gprNubeSel) return;
+        var canvas = ev.currentTarget;
+        var rect = canvas.getBoundingClientRect();
+        var cx = (ev.clientX - rect.left) * (canvas.width / rect.width);
+        var cy = (ev.clientY - rect.top) * (canvas.height / rect.height);
+        var g = this.gprNubeGeo;
+        if (cx < g.RX || cx > g.RX + g.RW || cy < g.RY || cy > g.RY + g.RH) return;
+
+        // Comprobar si hizo clic sobre una barra ya marcada (seleccionar)
+        for (var i = 0; i < this.gprNubeBarras.length; i++) {
+          var b = this.gprNubeBarras[i];
+          var bx = g.RX + ((b.x_m - g.xMin) / g.xSpan) * g.RW;
+          var by = g.RY + (b.z_cm / g.zMaxCm) * g.RH;
+          if (Math.hypot(cx - bx, cy - by) < 22) {
+            this.gprNubeBarraSelId = b.id;
+            this.dibujarEditorGprNube();
+            return;
+          }
+        }
+        // Nueva marca de barra en coordenadas físicas exactas (x_m, z_cm)
+        var xM = g.xMin + ((cx - g.RX) / g.RW) * g.xSpan;
+        var zCm = ((cy - g.RY) / g.RH) * g.zMaxCm;
+        var nuevo = {
+          id: 'bar_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
+          x_m: Math.round(xM * 10000) / 10000,
+          z_cm: Math.round(zCm * 10) / 10,
+          manual: true,
+          nota: ''
+        };
+        this.gprNubeBarras.push(nuevo);
+        this.gprNubeBarraSelId = nuevo.id;
+        this.dibujarEditorGprNube();
+      },
+
+      quitarBarraGprNube: function (id) {
+        this.gprNubeBarras = this.gprNubeBarras.filter(function (b) { return b.id !== id; });
+        if (this.gprNubeBarraSelId === id) this.gprNubeBarraSelId = null;
+        this.dibujarEditorGprNube();
+      },
+
+      limpiarBarrasGprNube: function () {
+        this.gprNubeBarras = [];
+        this.gprNubeBarraSelId = null;
+        this.dibujarEditorGprNube();
+      },
+
+      guardarEdicionGprNube: function () {
+        var self = this;
+        if (!this.obraActual || !this.gprNubeSel || this.gprNubeGuardando) return;
+        var exp = C.visorGpr.exportarEditadoProceqPng({
+          imgOriginal: this.gprNubeImgOrig,
+          matrizScan: this.gprNubeMatriz,
+          usarMatriz: this.gprNubeUsarMatriz,
+          ficha: this.gprNubeFicha,
+          profundidadMaxCm: this.gprNubeSel.profundidad_max_cm,
+          opts: this.gprNubeOpts,
+          barras: this.gprNubeBarras
+        });
+        if (!exp || !exp.dataUrl) {
+          this.toast('Espera a que cargue la imagen del radargrama antes de guardar.');
+          return;
+        }
+        var pid = this.obraActual.id;
+        var sc = this.gprNubeSel;
+        this.gprNubeGuardando = true;
+        C.api.post('/api/suite/proyectos/' + encodeURIComponent(pid) + '/gpr-nube/' + encodeURIComponent(sc.id) + '/edicion', {
+          png_base64: exp.dataUrl,
+          barras: exp.barras,
+          resumen: exp.resumen,
+          params: {
+            er: this.gprNubeOpts.er,
+            gain_db: this.gprNubeOpts.gainDb,
+            tgc_db_ns: this.gprNubeOpts.tgc,
+            noise: this.gprNubeOpts.noiseFilter,
+            paleta: this.gprNubeOpts.paleta,
+            brillo: this.gprNubeOpts.brillo,
+            contraste: this.gprNubeOpts.contraste,
+            modo_render: (this.gprNubeMatriz && this.gprNubeUsarMatriz) ? 'matriz' : 'imagen'
+          }
+        }).then(function (r) {
+          self.gprNubeGuardando = false;
+          self.gprNubeCacheBuster = Date.now();
+          sc.tiene_editado = true;
+          sc.ruta_editado = r.ruta_editado || (sc.ruta_base + '/editado.png');
+          sc.radargrama_img_path = sc.ruta_editado;
+          self.gprNubeSubModo = 'editado';
+          self.toast('Edición GPR #' + sc.scanner_num + ' guardada en Supabase (ya se incluye en el PDF)');
+          if (self.campoPaqSel) self.seleccionarPaqueteCampo(self.campoPaqSel);
+        }, function (err) {
+          self.gprNubeGuardando = false;
+          self.toast(err.mensaje || 'No se pudo guardar la edición GPR.');
+        });
+      },
+
+      editarDesdeModalGpr: function () {
+        if (!this.gprModal || !this.gprModal.gpr || !this.obraActual) return;
+        var scanId = this.gprModal.gpr.id;
+        this.gprModal = null;
+        this.gprVistaModo = 'nube';
+        this.cambiarTabObra('gpr');
+        var existente = (this.gprNubeEscaneos || []).find(function (x) { return x.id === scanId; });
+        if (existente) {
+          this.seleccionarEscaneoGprNube(existente);
+        } else {
+          this.cargarGprNube(this.obraActual.id, scanId);
+        }
       },
 
       cargarCatalogoGpr: function () {
@@ -2034,19 +2330,19 @@
             </div>
             <div class="modal-body stack-sm">
               <div style="text-align:center;background:#0f1412;border:1px solid var(--line);border-radius:8px;padding:8px;min-height:220px;display:flex;align-items:center;justify-content:center">
-                <img v-if="!gprModal.errorImg" :key="rutaImagenModalGpr()" :src="urlArchivoCampoNube(rutaImagenModalGpr(), 'gpr-escaneos')" :alt="'Radargrama GPR #' + gprModal.scanner_num" style="max-width:100%;max-height:62vh;object-fit:contain;border-radius:4px;display:block" @error="gprModal.errorImg = true" />
+                <img v-if="!gprModal.errorImg" :key="rutaImagenModalGpr() + '_' + gprNubeCacheBuster" :src="urlArchivoCampoNube(rutaImagenModalGpr(), 'gpr-escaneos', true)" :alt="'Radargrama GPR #' + gprModal.scanner_num" style="max-width:100%;max-height:62vh;object-fit:contain;border-radius:4px;display:block" @error="gprModal.errorImg = true" />
                 <div v-else class="muted" style="padding:24px;font-size:13px">No se pudo cargar la imagen <code>{{ rutaImagenModalGpr() }}</code> desde Supabase Storage.</div>
               </div>
 
               <div v-if="gprModal.ficha" class="card-subtle" style="font-size:12px">
                 <div class="grid-4" style="gap:8px">
                   <div v-if="gprModal.ficha.proyecto_gpr"><span class="muted">Proyecto GPR:</span><div class="ct-mono"><strong>{{ gprModal.ficha.proyecto_gpr }}</strong></div></div>
-                  <div v-if="gprModal.ficha.created"><span class="muted">Fecha escaneo:</span><div class="ct-mono">{{ gprModal.ficha.created }}</div></div>
-                  <div v-if="gprModal.ficha.length_m != null"><span class="muted">Longitud:</span><div class="ct-mono">{{ Number(gprModal.ficha.length_m).toFixed(2) }} m</div></div>
-                  <div v-if="gprModal.gpr.profundidad_max_cm != null || gprModal.ficha.max_depth_m != null"><span class="muted">Profundidad máx.:</span><div class="ct-mono">{{ gprModal.gpr.profundidad_max_cm != null ? (gprModal.gpr.profundidad_max_cm + ' cm') : ((Number(gprModal.ficha.max_depth_m) * 100).toFixed(1) + ' cm') }}</div></div>
-                  <div v-if="gprModal.ficha.er != null"><span class="muted">εr:</span><div class="ct-mono">{{ gprModal.ficha.er }}</div></div>
-                  <div v-if="gprModal.ficha.gain != null"><span class="muted">Ganancia:</span><div class="ct-mono">{{ gprModal.ficha.gain }}</div></div>
-                  <div v-if="gprModal.ficha.tgc != null"><span class="muted">TGC:</span><div class="ct-mono">{{ gprModal.ficha.tgc }}</div></div>
+                  <div v-if="gprModal.ficha.created"><span class="muted">Fecha escaneo:</span><div class="ct-mono">{{ fmtFecha(gprModal.ficha.created) }}</div></div>
+                  <div v-if="gprModal.ficha.length_m != null"><span class="muted">Longitud:</span><div class="ct-mono">{{ fmtNum(gprModal.ficha.length_m, 2) }} m</div></div>
+                  <div v-if="gprModal.gpr.profundidad_max_cm != null || gprModal.ficha.max_depth_m != null"><span class="muted">Profundidad máx.:</span><div class="ct-mono">{{ gprModal.gpr.profundidad_max_cm != null ? (fmtNum(gprModal.gpr.profundidad_max_cm, 1) + ' cm') : (fmtNum(Number(gprModal.ficha.max_depth_m) * 100, 1) + ' cm') }}</div></div>
+                  <div v-if="gprModal.ficha.er != null"><span class="muted">εr:</span><div class="ct-mono">{{ fmtNum(gprModal.ficha.er, 2) }}</div></div>
+                  <div v-if="gprModal.ficha.gain != null"><span class="muted">Ganancia:</span><div class="ct-mono">{{ fmtNum(gprModal.ficha.gain, 1) }} dB</div></div>
+                  <div v-if="gprModal.ficha.tgc != null"><span class="muted">TGC:</span><div class="ct-mono">{{ fmtNum(gprModal.ficha.tgc, 2) }} dB/ns</div></div>
                   <div v-if="gprModal.ficha.sensor"><span class="muted">Equipo:</span><div class="ct-mono">{{ gprModal.ficha.sensor }}</div></div>
                 </div>
                 <div v-if="gprModal.ficha.edicion && (gprModal.ficha.edicion.autor || gprModal.ficha.edicion.guardado)" class="ct-mono muted" style="margin-top:8px;padding-top:6px;border-top:1px solid var(--line);font-size:11px">
@@ -2059,10 +2355,13 @@
               </div>
 
               <div class="row-between" style="margin-top:4px;flex-wrap:wrap;gap:8px">
-                <a :href="urlArchivoCampoNube(rutaImagenModalGpr(), 'gpr-escaneos')" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir imagen ↗</a>
                 <div class="row" style="gap:6px">
-                  <button v-if="visorExterno.disponible && urlVisorEscaneo(gprModal.scanner_num) && esLevantamiento" class="btn btn-sm btn-yellow" @click="abrirEscaneoEnVisor(gprModal.scanner_num)">Abrir en Visor GPR</button>
-                  <a v-if="visorExterno.disponible && urlVisorEscaneo(gprModal.scanner_num)" :href="urlVisorEscaneo(gprModal.scanner_num)" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Visor en pestaña ↗</a>
+                  <a :href="urlArchivoCampoNube(rutaImagenModalGpr(), 'gpr-escaneos', true)" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir imagen ↗</a>
+                  <button v-if="esLevantamiento" class="btn btn-sm btn-yellow" @click="editarDesdeModalGpr">Editar barras en Visor GPR</button>
+                </div>
+                <div class="row" style="gap:6px">
+                  <button v-if="visorExterno.disponible && urlVisorEscaneo(gprModal.scanner_num) && esLevantamiento" class="btn btn-sm btn-subtle" @click="abrirEscaneoEnVisor(gprModal.scanner_num)">Visor local (PC)</button>
+                  <a v-if="visorExterno.disponible && urlVisorEscaneo(gprModal.scanner_num)" :href="urlVisorEscaneo(gprModal.scanner_num)" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Visor PC ↗</a>
                 </div>
               </div>
             </div>
@@ -2452,37 +2751,206 @@
                 </div>
               </div>
 
-              <!-- TAB: VISOR GPR (TU VISOR PROCEQ COMPLETO + VISOR RÁPIDO FICHA 5.3) -->
+              <!-- TAB: VISOR GPR (EDITOR EN LA NUBE SUPABASE + VISOR LOCAL PC + CSV RÁPIDO) -->
               <div v-if="obraTab === 'gpr'" class="fade-in stack">
-                <div class="card row-between">
-                  <div class="row">
+                <div class="card row-between" style="flex-wrap:wrap;gap:8px">
+                  <div class="row" style="flex-wrap:wrap;gap:6px">
                     <span class="tag-type ct-mono" style="background:var(--accent);color:var(--accent-ink)">VISOR GPR · PROCEQ</span>
-                    <button class="btn btn-sm" :class="gprVistaModo === 'completo' ? 'btn-yellow' : 'btn-subtle'" @click="gprVistaModo = 'completo'">
-                      Visor Completo (Proceq)
+                    <button class="btn btn-sm" :class="gprVistaModo === 'nube' ? 'btn-yellow' : 'btn-subtle'" @click="gprVistaModo = 'nube'; $nextTick(dibujarEditorGprNube)">
+                      Editor Nube ({{ gprNubeEscaneos.length }})
                     </button>
-                    <button class="btn btn-sm" :class="gprVistaModo === 'rapido' ? 'btn-yellow' : 'btn-subtle'" @click="gprVistaModo = 'rapido'">
-                      Visor Rápido / Ficha 5.3
+                    <button v-if="visorExterno.disponible" class="btn btn-sm" :class="gprVistaModo === 'completo' ? 'btn-yellow' : 'btn-subtle'" @click="gprVistaModo = 'completo'">
+                      Visor Local (PC)
+                    </button>
+                    <button class="btn btn-sm" :class="gprVistaModo === 'rapido' ? 'btn-yellow' : 'btn-subtle'" @click="gprVistaModo = 'rapido'; $nextTick(dibujarGpr)">
+                      Abrir CSV local
                     </button>
                   </div>
-                  <div class="row">
-                    <span v-if="visorEscaneoSel" class="pill ct-mono pill-ok">Escaneo #{{ visorEscaneoSel }}<template v-if="visorVisitaSel"> · {{ visorVisitaSel }}</template> <button style="margin-left:4px;font-weight:700" title="Ver toda la obra" @click="visorEscaneoSel = ''; visorVisitaSel = ''">×</button></span>
-                    <a v-if="visorExterno.disponible" :href="visorIframeUrl" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir visor en pestaña ↗</a>
-                    <button class="btn btn-sm btn-subtle" @click="cargarCatalogoGpr">Reconectar visor</button>
+                  <div class="row" style="gap:6px">
+                    <span v-if="visorEscaneoSel && gprVistaModo === 'completo'" class="pill ct-mono pill-ok">Escaneo #{{ visorEscaneoSel }}<template v-if="visorVisitaSel"> · {{ visorVisitaSel }}</template> <button style="margin-left:4px;font-weight:700" title="Ver toda la obra" @click="visorEscaneoSel = ''; visorVisitaSel = ''">×</button></span>
+                    <a v-if="visorExterno.disponible && gprVistaModo === 'completo'" :href="visorIframeUrl" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir visor PC ↗</a>
+                    <button class="btn btn-sm btn-subtle" @click="obraActual && cargarGprNube(obraActual.id); cargarCatalogoGpr()">↻ Actualizar</button>
                   </div>
                 </div>
 
-                <!-- MODO 1: VISOR GPR COMPLETO DE STEVEN (app_proceq_visor.py embebido) -->
-                <div v-if="gprVistaModo === 'completo'" class="stack-sm">
+                <!-- MODO 0 (PRINCIPAL EN RENDER): EDITOR GPR EN LA NUBE (SUPABASE) -->
+                <div v-if="gprVistaModo === 'nube'" class="stack">
+                  <div v-if="gprNubeCargando && !gprNubeEscaneos.length" class="card muted" style="padding:28px;text-align:center">Cargando radargramas de la obra desde Supabase…</div>
+
+                  <div v-else-if="gprNubeEscaneos.length" style="display:grid;grid-template-columns:280px minmax(0,1fr);gap:14px;align-items:start">
+                    <!-- Lista izquierda: visitas + buscador + escaneos -->
+                    <div class="card stack-sm" style="padding:12px">
+                      <input v-model="gprNubeFiltro" class="input" placeholder="Buscar # escáner, código, tipo..." />
+                      <div v-if="gprNubeVisitas.length > 1" class="row" style="flex-wrap:wrap;gap:4px">
+                        <button class="pill ct-mono" style="cursor:pointer;border:0" :style="!gprNubeVisitaFiltro ? 'background:var(--accent);color:var(--accent-ink)' : ''" @click="gprNubeVisitaFiltro = ''">Todas ({{ gprNubeEscaneos.length }})</button>
+                        <button v-for="vs in gprNubeVisitas" :key="vs.nombre" class="pill ct-mono" style="cursor:pointer;border:0" :style="gprNubeVisitaFiltro === vs.nombre ? 'background:var(--accent);color:var(--accent-ink)' : ''" @click="gprNubeVisitaFiltro = vs.nombre">{{ vs.nombre }} ({{ vs.total }})</button>
+                      </div>
+                      <div class="stack-sm" style="max-height:680px;overflow-y:auto;padding-right:2px;gap:6px">
+                        <button v-for="sc in gprNubeFiltrados" :key="sc.id" class="card-subtle card-clickable" style="text-align:left;padding:9px 10px" :style="gprNubeSel && gprNubeSel.id === sc.id ? 'border-color:var(--accent);background:var(--accent-soft)' : ''" @click="seleccionarEscaneoGprNube(sc)">
+                          <div class="row-between">
+                            <strong class="ct-mono">#{{ sc.scanner_num }}</strong>
+                            <span class="pill ct-mono" :class="sc.tiene_editado ? 'pill-ok' : ''" style="font-size:10px">{{ sc.tiene_editado ? 'Editado' : 'Original' }}</span>
+                          </div>
+                          <div style="font-size:11.5px;margin-top:3px;font-weight:500" v-if="sc.elemento">
+                            {{ [sc.elemento.tipo, sc.elemento.codigo].filter(Boolean).join(' · ') }}
+                            <span v-if="sc.elemento.nivel" class="muted"> · {{ sc.elemento.nivel }}</span>
+                          </div>
+                          <div class="ct-mono muted" style="font-size:10.5px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">{{ sc.visita_nombre }}</div>
+                        </button>
+                        <div v-if="!gprNubeFiltrados.length" class="muted" style="padding:14px;text-align:center;font-size:12px">Sin coincidencias.</div>
+                      </div>
+                    </div>
+
+                    <!-- Editor interactivo derecha -->
+                    <div v-if="gprNubeSel" class="stack">
+                      <div class="card row-between" style="flex-wrap:wrap;gap:8px">
+                        <div>
+                          <div class="row" style="gap:6px;flex-wrap:wrap">
+                            <strong class="ct-display" style="font-size:18px">GPR #{{ gprNubeSel.scanner_num }}</strong>
+                            <span v-if="gprNubeSel.elemento" class="pill ct-mono">{{ [gprNubeSel.elemento.tipo, gprNubeSel.elemento.codigo].filter(Boolean).join(' · ') }}</span>
+                            <span class="pill ct-mono" :class="gprNubeSel.tiene_editado ? 'pill-ok' : 'pill-info'">{{ gprNubeSel.tiene_editado ? 'Tiene edición' : 'Solo original' }}</span>
+                            <span v-if="gprNubeMatriz" class="pill ct-mono pill-ok" title="Matriz .npz cargada: εr, Ganancia y TGC recalculan la señal real">Matriz activa</span>
+                          </div>
+                          <div class="ct-mono muted" style="font-size:11.5px;margin-top:2px">
+                            {{ gprNubeSel.visita_nombre }}<template v-if="gprNubeSel.elemento && gprNubeSel.elemento.ejes_texto"> · Ejes: {{ gprNubeSel.elemento.ejes_texto }}</template><template v-if="gprNubeFicha && gprNubeFicha.proyecto_gpr"> · {{ gprNubeFicha.proyecto_gpr }}</template>
+                          </div>
+                        </div>
+                        <div class="row" style="gap:6px;flex-wrap:wrap">
+                          <button class="btn btn-sm" :class="gprNubeSubModo === 'editar' ? 'btn-yellow' : 'btn-subtle'" @click="gprNubeSubModo = 'editar'; $nextTick(dibujarEditorGprNube)">Editor interactivo</button>
+                          <button v-if="gprNubeSel.tiene_editado" class="btn btn-sm" :class="gprNubeSubModo === 'editado' ? 'btn-yellow' : 'btn-subtle'" @click="gprNubeSubModo = 'editado'">Ver editado guardado</button>
+                          <button class="btn btn-sm" :class="gprNubeSubModo === 'original' ? 'btn-yellow' : 'btn-subtle'" @click="gprNubeSubModo = 'original'">Ver original</button>
+                        </div>
+                      </div>
+
+                      <!-- Sub-vista: Editor interactivo sobre Canvas 1600x960 -->
+                      <div v-if="gprNubeSubModo === 'editar'" class="stack">
+                        <div class="grid-4">
+                          <div class="card"><div class="kpi-label">Barras marcadas</div><div class="ct-display kpi-val">{{ gprNubeCalculo.resumen.n }}</div></div>
+                          <div class="card"><div class="kpi-label">Separación media ΔX</div><div class="ct-display kpi-val">{{ gprNubeCalculo.resumen.dx_mean != null ? (fmtNum(gprNubeCalculo.resumen.dx_mean, 1) + ' cm') : '—' }}</div></div>
+                          <div class="card"><div class="kpi-label">Recubrimiento medio Z</div><div class="ct-display kpi-val c-ok">{{ gprNubeCalculo.resumen.z_mean != null ? (fmtNum(gprNubeCalculo.resumen.z_mean, 1) + ' cm') : '—' }}</div></div>
+                          <div class="card"><div class="kpi-label">Longitud escaneo</div><div class="ct-display kpi-val">{{ gprNubeCalculo.resumen.longitud_m != null ? (fmtNum(gprNubeCalculo.resumen.longitud_m, 2) + ' m') : '—' }}</div></div>
+                        </div>
+
+                        <div class="card stack-sm">
+                          <div class="row-between" style="flex-wrap:wrap;gap:6px;font-size:12px">
+                            <span class="muted">Haz <strong>clic</strong> sobre cada hipérbola para marcar una barra (<strong>#1, #2…</strong>). Clic sobre un círculo para seleccionarlo.</span>
+                            <div class="row" style="gap:6px">
+                              <button v-if="gprNubeBarras.length" class="btn btn-sm btn-subtle" @click="limpiarBarrasGprNube">Limpiar marcas</button>
+                              <button class="btn btn-yellow btn-sm" :disabled="gprNubeGuardando || (!gprNubeImgOrig && !gprNubeMatriz)" @click="guardarEdicionGprNube">
+                                {{ gprNubeGuardando ? 'Guardando en Supabase…' : 'Guardar edición en Supabase' }}
+                              </button>
+                            </div>
+                          </div>
+
+                          <div style="background:#080b0a;border-radius:8px;overflow:hidden;border:1px solid var(--line)">
+                            <canvas id="gprNubeCanvasV2" width="1600" height="960" style="width:100%;height:auto;display:block;cursor:crosshair" @click="clicEditorGprNube"></canvas>
+                          </div>
+
+                          <!-- Controles: si hay matriz.npz -> εr/Gain/TGC/Filtro real; si solo imagen -> Brillo/Contraste -->
+                          <div v-if="gprNubeMatriz" class="stack-sm" style="padding-top:8px;border-top:1px solid var(--line);font-size:12px">
+                            <div class="row-between">
+                              <label class="row"><input type="checkbox" v-model="gprNubeUsarMatriz" @change="dibujarEditorGprNube" /> <strong>Recalcular desde matriz real (.npz)</strong></label>
+                              <span class="ct-mono muted">{{ gprNubeMatriz.trazas_original }} trazas · {{ gprNubeMatriz.filas_original }} muestras</span>
+                            </div>
+                            <div v-if="gprNubeUsarMatriz" class="grid-4">
+                              <label class="stack-sm" style="gap:3px">
+                                <div class="row-between"><span>εr</span><strong class="ct-mono">{{ fmtNum(gprNubeOpts.er, 2) }}</strong></div>
+                                <input type="range" min="2.0" max="12.0" step="0.1" v-model.number="gprNubeOpts.er" @input="dibujarEditorGprNube" />
+                              </label>
+                              <label class="stack-sm" style="gap:3px">
+                                <div class="row-between"><span>Ganancia</span><strong class="ct-mono">{{ fmtNum(gprNubeOpts.gainDb, 1) }} dB</strong></div>
+                                <input type="range" min="-6" max="24" step="0.5" v-model.number="gprNubeOpts.gainDb" @input="dibujarEditorGprNube" />
+                              </label>
+                              <label class="stack-sm" style="gap:3px">
+                                <div class="row-between"><span>TGC</span><strong class="ct-mono">{{ fmtNum(gprNubeOpts.tgc, 2) }}</strong></div>
+                                <input type="range" min="0" max="4" step="0.1" v-model.number="gprNubeOpts.tgc" @input="dibujarEditorGprNube" />
+                              </label>
+                              <div class="row" style="gap:8px;align-items:center">
+                                <label class="row"><input type="checkbox" v-model="gprNubeOpts.noiseFilter" @change="dibujarEditorGprNube" /> Filtro fondo</label>
+                                <select class="input ct-mono" style="width:auto;padding:4px 8px" v-model="gprNubeOpts.paleta" @change="dibujarEditorGprNube">
+                                  <option value="proceq">Proceq</option>
+                                  <option value="ambar">Ámbar</option>
+                                </select>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div v-if="!gprNubeMatriz || !gprNubeUsarMatriz" class="grid-3" style="padding-top:8px;border-top:1px solid var(--line);font-size:12px;align-items:center">
+                            <label class="stack-sm" style="gap:3px">
+                              <div class="row-between"><span>Brillo imagen</span><strong class="ct-mono">{{ gprNubeOpts.brillo }}%</strong></div>
+                              <input type="range" min="60" max="160" step="5" v-model.number="gprNubeOpts.brillo" @input="dibujarEditorGprNube" />
+                            </label>
+                            <label class="stack-sm" style="gap:3px">
+                              <div class="row-between"><span>Contraste imagen</span><strong class="ct-mono">{{ gprNubeOpts.contraste }}%</strong></div>
+                              <input type="range" min="60" max="180" step="5" v-model.number="gprNubeOpts.contraste" @input="dibujarEditorGprNube" />
+                            </label>
+                            <div class="row" style="justify-content:flex-end;gap:6px">
+                              <button class="btn btn-sm btn-subtle" @click="gprNubeOpts.brillo = 100; gprNubeOpts.contraste = 100; dibujarEditorGprNube()">Restablecer</button>
+                              <span v-if="!gprNubeMatriz" class="muted" style="font-size:11px" title="Al subir matriz.npz se activan εr, Ganancia y TGC reales">Sin matriz .npz (marcaje sobre original)</span>
+                            </div>
+                          </div>
+                        </div>
+
+                        <!-- Tabla editable de barras marcadas (sin diámetro automático) -->
+                        <div class="table-wrap">
+                          <div class="table-head-bar">
+                            <strong>Barras marcadas ({{ gprNubeCalculo.barras.length }})</strong>
+                            <span class="muted" style="font-size:11.5px">Al guardar se genera <code>editado.png</code> con círculos y esta tabla impresa (original intacto)</span>
+                          </div>
+                          <table>
+                            <thead><tr><th>Barra</th><th>Pos. X (m)</th><th>Sep. ΔX (cm)</th><th>Recub. Z (cm)</th><th></th></tr></thead>
+                            <tbody>
+                              <tr v-for="b in gprNubeCalculo.barras" :key="b.id" :style="gprNubeBarraSelId === b.id ? 'background:var(--accent-soft)' : ''" @click="gprNubeBarraSelId = b.id; dibujarEditorGprNube()">
+                                <td class="ct-mono"><strong>#{{ b.num }}</strong></td>
+                                <td class="ct-mono">{{ b.x_m.toFixed(3) }}</td>
+                                <td class="ct-mono">{{ b.dx_cm != null ? (b.dx_cm.toFixed(1) + ' cm') : '—' }}</td>
+                                <td class="ct-mono">{{ b.z_cm.toFixed(1) }} cm</td>
+                                <td style="text-align:right"><button class="btn btn-sm btn-danger" @click.stop="quitarBarraGprNube(b.id)">Quitar</button></td>
+                              </tr>
+                              <tr v-if="!gprNubeCalculo.barras.length"><td colspan="5" class="muted" style="text-align:center;padding:16px">Haz clic en el radargrama arriba para marcar la primera barra.</td></tr>
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+
+                      <!-- Sub-vista: Imagen editada guardada en Supabase -->
+                      <div v-else-if="gprNubeSubModo === 'editado' && gprNubeSel.ruta_editado" class="card stack-sm">
+                        <div class="row-between">
+                          <strong>Radargrama editado guardado en Supabase</strong>
+                          <a :href="urlArchivoCampoNube(gprNubeSel.ruta_editado, 'gpr-escaneos', true)" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir imagen ↗</a>
+                        </div>
+                        <img :key="gprNubeSel.ruta_editado + '_' + gprNubeCacheBuster" :src="urlArchivoCampoNube(gprNubeSel.ruta_editado, 'gpr-escaneos', true)" style="width:100%;max-height:72vh;object-fit:contain;border-radius:8px;border:1px solid var(--line);background:#fff" />
+                      </div>
+
+                      <!-- Sub-vista: Imagen original guardada en Supabase -->
+                      <div v-else class="card stack-sm">
+                        <div class="row-between">
+                          <strong>Radargrama original (intacto)</strong>
+                          <a :href="urlArchivoCampoNube(gprNubeSel.ruta_original, 'gpr-escaneos', true)" target="_blank" rel="noopener" class="btn btn-sm btn-subtle">Abrir imagen ↗</a>
+                        </div>
+                        <img :key="gprNubeSel.ruta_original" :src="urlArchivoCampoNube(gprNubeSel.ruta_original, 'gpr-escaneos', true)" style="width:100%;max-height:72vh;object-fit:contain;border-radius:8px;border:1px solid var(--line);background:#080b0a" />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div v-else class="card stack-sm" style="padding:28px;text-align:center">
+                    <div style="font-weight:600;font-size:14px">Todavía no hay escaneos GPR subidos a la nube para esta obra</div>
+                    <div class="muted" style="max-width:520px;margin:0 auto">Sube los radargramas con <code>gpr\subir_nube.py --subir</code> o cambia a <strong>Abrir CSV local</strong> arriba para inspeccionar un archivo Proceq de tu computadora.</div>
+                  </div>
+                </div>
+
+                <!-- MODO 1: VISOR GPR COMPLETO DE STEVEN (app_proceq_visor.py embebido cuando corre en PC local) -->
+                <div v-else-if="gprVistaModo === 'completo'" class="stack-sm">
                   <div v-if="visorExterno.disponible" class="card" style="padding:0;overflow:hidden">
                     <iframe :src="visorIframeUrl" style="width:100%;height:780px;border:0;display:block;background:#0f1419" title="Visor GPR Proceq CATDIC"></iframe>
                   </div>
                   <div v-else class="card stack-sm" style="padding:28px;text-align:center">
-                    <div style="font-weight:600;font-size:14px">El Visor GPR Proceq ({{ visorExterno.url }}) no está respondiendo ahora</div>
-                    <div class="muted" style="max-width:560px;margin:0 auto">Inicia <code>ABRIR_VISOR_PROCEQ.bat</code> en tu PC (o define <code>CATDIC_VISOR_GPR_URL</code> en la nube) y pulsa <strong>Reconectar visor</strong>, o cambia a <strong>Visor Rápido / Ficha 5.3</strong> arriba.</div>
+                    <div style="font-weight:600;font-size:14px">El Visor GPR local ({{ visorExterno.url }}) no está activo en esta computadora</div>
+                    <div class="muted" style="max-width:560px;margin:0 auto">Usa el botón <strong>Editor Nube</strong> arriba para editar directamente desde internet, o inicia <code>ABRIR_VISOR_PROCEQ.bat</code> en tu PC.</div>
                   </div>
                 </div>
 
-                <!-- MODO 2: VISOR RÁPIDO INTEGRADO PARA FICHA 5.3 -->
+                <!-- MODO 2: VISOR RÁPIDO CSV LOCAL -->
                 <div v-else class="stack">
                 <div class="card row-between">
                   <div class="row">

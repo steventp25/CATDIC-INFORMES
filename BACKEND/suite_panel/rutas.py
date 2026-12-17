@@ -5,12 +5,16 @@
 # y Fundación F2 (todas las rutas registradas en identidad/guardia.py).
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
+import io
 import json
 import os
 import re
+import struct
 import uuid
+import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -1172,6 +1176,351 @@ def estado_visor_gpr_externo():
         except Exception:
             disponible = False
     return {"disponible": disponible, "url": url, "version": version}
+
+
+# =============================================================================
+# Visor y Editor GPR en la Nube (Supabase Storage `gpr-escaneos` + `escaneos_gpr`)
+# =============================================================================
+
+_RUTA_BASE_GPR_RE = re.compile(r"^([a-z0-9-]+/[a-z0-9-]+/[a-z0-9-]+)/[^/]+$")
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_MAX_PNG_EDICION_BYTES = 10 * 1024 * 1024
+
+
+def _ruta_base_gpr(radargrama_img_path: str, archivo_gpr_path: str = "") -> str:
+    for p in (radargrama_img_path, archivo_gpr_path):
+        limpio = str(p or "").strip().lstrip("/")
+        m = _RUTA_BASE_GPR_RE.match(limpio)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _leer_npy_bytes(raw: bytes) -> tuple[tuple[int, ...], list[float]]:
+    """Lector liviano en Python puro para arreglos numéricos .npy (sin requerir numpy en Render)."""
+    if len(raw) < 10 or raw[:6] != b"\x93NUMPY":
+        raise ValueError("Archivo .npy inválido.")
+    major, _minor = raw[6], raw[7]
+    if major == 1:
+        hlen = struct.unpack("<H", raw[8:10])[0]
+        off = 10
+    else:
+        hlen = struct.unpack("<I", raw[8:12])[0]
+        off = 12
+    hdr = ast.literal_eval(raw[off:off + hlen].decode("latin-1").strip())
+    descr = str(hdr["descr"])
+    shape = tuple(int(x) for x in hdr["shape"])
+    fortran = bool(hdr.get("fortran_order", False))
+    endian = ">" if descr.startswith(">") else "<"
+    code_map = {"f4": ("f", 4), "f8": ("d", 8), "i2": ("h", 2), "i4": ("i", 4), "u2": ("H", 2), "u4": ("I", 4)}
+    tipo = descr[1:] if descr[:1] in ("<", ">", "|", "=") else descr
+    if tipo not in code_map:
+        raise ValueError(f"Tipo de dato .npy no soportado: {descr}")
+    fmt_char, itemsize = code_map[tipo]
+    total = 1
+    for dim in shape:
+        total *= dim
+    data_start = off + hlen
+    vals = list(struct.unpack(f"{endian}{total}{fmt_char}", raw[data_start:data_start + total * itemsize]))
+    if fortran and len(shape) == 2:
+        n_rows, n_cols = shape
+        trans = [0.0] * total
+        for r in range(n_rows):
+            for c in range(n_cols):
+                trans[r * n_cols + c] = vals[c * n_rows + r]
+        vals = trans
+    return shape, vals
+
+
+def _parse_matriz_npz_bytes(raw: bytes, max_cols: int = 240, max_rows: int = 160) -> Dict[str, Any]:
+    """Lee un archivo matriz.npz (t_ns, x_m opcional, A) y devuelve la matriz reducida para visor-gpr.js."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        nombres = {n.lower(): n for n in zf.namelist()}
+        if "a.npy" not in nombres or "t_ns.npy" not in nombres:
+            raise ValueError("El archivo matriz.npz debe contener A.npy y t_ns.npy.")
+        shape_a, vals_a = _leer_npy_bytes(zf.read(nombres["a.npy"]))
+        if len(shape_a) != 2 or shape_a[0] < 2 or shape_a[1] < 2:
+            raise ValueError("La matriz A en matriz.npz no es bidimensional válida.")
+        n_rows, n_cols = shape_a
+        _, t_vals = _leer_npy_bytes(zf.read(nombres["t_ns.npy"]))
+        if "x_m.npy" in nombres:
+            _, x_vals = _leer_npy_bytes(zf.read(nombres["x_m.npy"]))
+        else:
+            x_vals = [c * 0.01 for c in range(n_cols)]
+
+    r_step = max(1, n_rows // max_rows)
+    c_step = max(1, n_cols // max_cols)
+    t_sub = [round(float(t_vals[r]), 4) for r in range(0, min(n_rows, len(t_vals)), r_step)]
+    x_sub = [round(float(x_vals[c]), 4) for c in range(0, min(n_cols, len(x_vals)), c_step)]
+    mat = [
+        [round(float(vals_a[r * n_cols + c]), 4) for c in range(0, n_cols, c_step)]
+        for r in range(0, n_rows, r_step)
+    ]
+    return {
+        "t_ns": t_sub,
+        "x_m": x_sub,
+        "matriz": mat,
+        "filas_original": n_rows,
+        "trazas_original": n_cols,
+    }
+
+
+def _enviar_edicion_gpr_edge(
+    scan_id: str,
+    proyecto_id: str,
+    ruta_base: str,
+    png_bytes: bytes,
+    edicion_doc: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Envía editado.png + edicion.json a la Edge Function `guardar-edicion-gpr`."""
+    cfg = _cargar_config_supabase()
+    if not cfg["url"] or not cfg["token"]:
+        raise HTTPException(
+            status_code=503,
+            detail="Faltan SUPABASE_URL o CATDIC_CAMPO_TOKEN en el entorno para guardar ediciones GPR.",
+        )
+    url = f"{cfg['url']}/functions/v1/guardar-edicion-gpr"
+    datos_json = json.dumps(
+        {"id": scan_id, "proyecto_id": proyecto_id, "ruta": ruta_base, "edicion": edicion_doc},
+        ensure_ascii=False,
+    )
+    try:
+        r = httpx.post(
+            url,
+            headers={"X-CATDIC-Campo-Token": cfg["token"]},
+            data={"datos": datos_json},
+            files={"editado": ("editado.png", png_bytes, "image/png")},
+            timeout=60.0,
+        )
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"No se pudo guardar la edición en Supabase: {exc}")
+    if r.status_code != 200:
+        detalle = r.text[:240]
+        try:
+            detalle = r.json().get("detail", detalle)
+        except Exception:
+            pass
+        raise HTTPException(status_code=r.status_code, detail=f"Error guardando edición GPR: {detalle}")
+    return r.json()
+
+
+class GuardarEdicionGprPayload(BaseModel):
+    png_base64: str = Field(..., min_length=20)
+    barras: List[Dict[str, Any]] = Field(default_factory=list)
+    params: Dict[str, Any] = Field(default_factory=dict)
+    resumen: Dict[str, Any] = Field(default_factory=dict)
+
+
+@router.get("/proyectos/{proyecto_id}/gpr-nube")
+def listar_escaneos_gpr_nube(proyecto_id: str):
+    """Lista los radargramas publicados en `escaneos_gpr` de una obra, agrupados por visita y con datos del elemento."""
+    conn = get_connection()
+    try:
+        _cargar_proyecto(conn, proyecto_id)
+        if not _tabla_existe(conn, "escaneos_gpr"):
+            return {"disponible": False, "escaneos": [], "visitas": []}
+
+        # Mapa slug_visita -> nombre_visita real desde campo_paquetes_v3
+        visitas_por_slug: Dict[str, str] = {}
+        if _tabla_existe(conn, "campo_paquetes_v3"):
+            for pr in conn.execute(
+                "SELECT DISTINCT nombre_visita FROM campo_paquetes_v3 WHERE proyecto_id = ?",
+                (proyecto_id,),
+            ).fetchall():
+                nv = str(pr["nombre_visita"] or "").strip()
+                if nv:
+                    visitas_por_slug[gen_levantamiento.slug_gpr(nv)] = nv
+
+        # Última versión de elementos_campo para mostrar código/tipo/nivel/ejes en la lista
+        elems_por_id: Dict[str, Dict[str, Any]] = {}
+        elems_por_visita_sc: Dict[tuple[str, str], Dict[str, Any]] = {}
+        if _tabla_existe(conn, "elementos_campo") and _tabla_existe(conn, "campo_paquetes_v3"):
+            paq_rows = conn.execute(
+                """SELECT id, id_cliente, nombre_visita FROM campo_paquetes_v3
+                   WHERE proyecto_id = ? ORDER BY version_paquete DESC, recibido_en DESC""",
+                (proyecto_id,),
+            ).fetchall()
+            ultimos_paq: Dict[str, tuple[str, str]] = {}
+            for pr in paq_rows:
+                cid = str(pr["id_cliente"] or pr["id"])
+                if cid not in ultimos_paq:
+                    ultimos_paq[cid] = (str(pr["id"]), str(pr["nombre_visita"] or ""))
+            for pid_v3, nv in ultimos_paq.values():
+                vslug = gen_levantamiento.slug_gpr(nv)
+                for er in conn.execute(
+                    """SELECT id, orden, tipo, codigo, nivel, ejes_texto, scanner_num
+                       FROM elementos_campo WHERE paquete_v3_id = ?""",
+                    (pid_v3,),
+                ).fetchall():
+                    ed = {k: _serializar_campo(er[k]) for k in er.keys()}
+                    ed["visita_nombre"] = nv
+                    elems_por_id[str(ed["id"])] = ed
+                    sc = str(ed.get("scanner_num") or "").strip()
+                    if sc and vslug:
+                        elems_por_visita_sc[(vslug, sc)] = ed
+
+        rows = conn.execute(
+            """SELECT id, elemento_id, scanner_num, cara_escaneada, direccion,
+                      archivo_gpr_path, radargrama_img_path, profundidad_max_cm, notas_tecnicas
+               FROM escaneos_gpr WHERE proyecto_id = ?
+               ORDER BY radargrama_img_path ASC, scanner_num ASC""",
+            (proyecto_id,),
+        ).fetchall()
+
+        escaneos: List[Dict[str, Any]] = []
+        visitas_set: Dict[str, int] = {}
+        for r in rows:
+            gd = {k: _serializar_campo(r[k]) for k in r.keys()}
+            ui = _resumen_gpr_para_ui(gd)
+            ruta_base = _ruta_base_gpr(ui["radargrama_img_path"], ui["ruta_ficha"])
+            partes = ruta_base.split("/") if ruta_base else []
+            vslug = partes[1] if len(partes) >= 2 else ""
+            visita_nom = visitas_por_slug.get(vslug) or (vslug.replace("-", " ").title() if vslug else "Sin visita")
+            sc = str(ui["scanner_num"] or "").strip()
+            el_info = elems_por_id.get(str(gd.get("elemento_id") or "")) or elems_por_visita_sc.get((vslug, sc))
+            if el_info and el_info.get("visita_nombre"):
+                visita_nom = el_info["visita_nombre"]
+            visitas_set[visita_nom] = visitas_set.get(visita_nom, 0) + 1
+            escaneos.append({
+                **ui,
+                "ruta_base": ruta_base,
+                "ruta_edicion": f"{ruta_base}/edicion.json" if ruta_base else "",
+                "ruta_matriz": f"{ruta_base}/matriz.npz" if ruta_base else "",
+                "visita_slug": vslug,
+                "visita_nombre": visita_nom,
+                "elemento": {
+                    "id": el_info["id"],
+                    "orden": el_info.get("orden"),
+                    "tipo": el_info.get("tipo") or "",
+                    "codigo": el_info.get("codigo") or "",
+                    "nivel": el_info.get("nivel") or "",
+                    "ejes_texto": el_info.get("ejes_texto") or "",
+                } if el_info else None,
+            })
+
+        visitas_res = [{"nombre": k, "total": v} for k, v in sorted(visitas_set.items())]
+        return {"disponible": True, "escaneos": escaneos, "visitas": visitas_res, "total": len(escaneos)}
+    finally:
+        conn.close()
+
+
+@router.get("/proyectos/{proyecto_id}/gpr-nube/{uid}/matriz")
+def leer_matriz_gpr_nube(proyecto_id: str, uid: str):
+    """Descarga y decodifica matriz.npz (si existe en gpr-escaneos) para recalcular εr/Gain/TGC en el navegador."""
+    scan_id = uid
+    conn = get_connection()
+    try:
+        _cargar_proyecto(conn, proyecto_id)
+        if not _tabla_existe(conn, "escaneos_gpr"):
+            raise HTTPException(status_code=404, detail="Tabla escaneos_gpr no disponible.")
+        row = conn.execute(
+            """SELECT id, scanner_num, archivo_gpr_path, radargrama_img_path
+               FROM escaneos_gpr WHERE id = ? AND proyecto_id = ?""",
+            (scan_id, proyecto_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Escaneo GPR no encontrado en esta obra.")
+        ruta_base = _ruta_base_gpr(row["radargrama_img_path"], row["archivo_gpr_path"])
+        scanner_num = str(row["scanner_num"] or scan_id)
+    finally:
+        conn.close()
+
+    if not ruta_base:
+        return {"disponible": False, "id": scan_id, "motivo": "sin_ruta_base"}
+
+    raw = informes_nube.descargar_de_storage(informes_nube.BUCKET_GPR, f"{ruta_base}/matriz.npz", timeout=35.0)
+    if not raw:
+        return {"disponible": False, "id": scan_id, "motivo": "sin_matriz_subida"}
+    try:
+        datos = _parse_matriz_npz_bytes(raw)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"No se pudo leer matriz.npz: {exc}")
+    return {"disponible": True, "id": scanner_num, "scan_id": scan_id, **datos}
+
+
+@router.post("/proyectos/{proyecto_id}/gpr-nube/{uid}/edicion")
+def guardar_edicion_gpr_nube(proyecto_id: str, uid: str, cuerpo: GuardarEdicionGprPayload):
+    """Guarda editado.png + edicion.json hechos desde la pestaña Visor GPR de CATDIC Suite hacia Supabase."""
+    scan_id = uid
+    raw_b64 = cuerpo.png_base64.strip()
+    if "," in raw_b64 and raw_b64.lower().startswith("data:image/png"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        png_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Imagen PNG base64 no válida.")
+    if not png_bytes.startswith(_PNG_MAGIC) or len(png_bytes) > _MAX_PNG_EDICION_BYTES:
+        raise HTTPException(status_code=400, detail="La imagen debe ser un PNG válido menor de 10 MB.")
+
+    conn = get_connection()
+    try:
+        _cargar_proyecto(conn, proyecto_id)
+        if not _tabla_existe(conn, "escaneos_gpr"):
+            raise HTTPException(status_code=404, detail="Tabla escaneos_gpr no disponible.")
+        row = conn.execute(
+            """SELECT id, scanner_num, archivo_gpr_path, radargrama_img_path
+               FROM escaneos_gpr WHERE id = ? AND proyecto_id = ?""",
+            (scan_id, proyecto_id),
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Escaneo GPR no encontrado en esta obra.")
+        ruta_base = _ruta_base_gpr(row["radargrama_img_path"], row["archivo_gpr_path"])
+        scanner_num = str(row["scanner_num"] or "")
+        if not ruta_base:
+            raise HTTPException(status_code=422, detail="El escaneo no tiene una carpeta de Storage válida.")
+    finally:
+        conn.close()
+
+    edicion_doc = {
+        "autor": usuario_auditoria() or "Ingeniero",
+        "guardado": datetime.now().isoformat(timespec="seconds"),
+        "scanner_num": scanner_num,
+        "params": cuerpo.params or {},
+        "barras": cuerpo.barras or [],
+        "resumen": cuerpo.resumen or {},
+        "origen": "catdic-suite-web",
+    }
+    res_edge = _enviar_edicion_gpr_edge(scan_id, proyecto_id, ruta_base, png_bytes, edicion_doc)
+    editado_path = str(res_edge.get("radargrama_img_path") or f"{ruta_base}/editado.png")
+    edicion_path = str(res_edge.get("edicion_path") or f"{ruta_base}/edicion.json")
+
+    conn = get_connection()
+    try:
+        conn.execute(
+            "UPDATE escaneos_gpr SET radargrama_img_path = ? WHERE id = ? AND proyecto_id = ?",
+            (editado_path, scan_id, proyecto_id),
+        )
+        conn.execute(
+            """INSERT INTO auditoria (fecha_hora, usuario, modulo, accion, entidad_id, detalle_json)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                datetime.now().isoformat(),
+                usuario_auditoria(),
+                "VISOR_GPR_NUBE",
+                "GUARDAR_EDICION_GPR",
+                scan_id,
+                json.dumps(
+                    {
+                        "proyecto_id": proyecto_id,
+                        "scanner_num": scanner_num,
+                        "ruta_editado": editado_path,
+                        "barras": len(cuerpo.barras or []),
+                    },
+                    ensure_ascii=False,
+                ),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "ok": True,
+        "scan_id": scan_id,
+        "ruta_editado": editado_path,
+        "ruta_edicion": edicion_path,
+        "bytes": len(png_bytes),
+    }
 
 
 # =============================================================================
