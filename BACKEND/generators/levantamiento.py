@@ -347,6 +347,90 @@ def _etiqueta_modo(modo: str) -> str:
     return limpiar_texto(modo)
 
 
+def _ruta_radargrama_elemento(el: Dict[str, Any]) -> Tuple[str, bool]:
+    """Devuelve (radargrama_img_path, es_editado) prefiriendo editado.png y usando original.png si no hay."""
+    gpr_list = el.get("gpr") or []
+    primera_ruta = ""
+    for g in gpr_list:
+        ruta = str(g.get("radargrama_img_path") or "").strip().lstrip("/")
+        if not ruta:
+            continue
+        if ruta.lower().endswith("/editado.png"):
+            return ruta, True
+        if not primera_ruta:
+            primera_ruta = ruta
+    return primera_ruta, False
+
+
+def _gpr_tiene_resultados_humanos(g: Dict[str, Any]) -> bool:
+    """True solo si existen resultados técnicos/numéricos cargados en BD (no solo la fila o imagen)."""
+    if any(
+        g.get(k) is not None
+        for k in ("cantidad_varillas", "espaciamiento_cm", "recubrimiento_cm", "diametro_est_mm")
+    ):
+        return True
+    return bool(limpiar_opcional(g.get("notas_tecnicas")))
+
+
+def _evaluar_pendientes_levantamiento(
+    proyecto: Dict[str, Any],
+    visitas: List[Dict[str, Any]],
+    total_scanners: int,
+    total_gpr_radargrama: int,
+    total_gpr_resultados: int,
+) -> List[str]:
+    """Lista real de datos faltantes para decidir estado Preliminar vs Generado y avisos del PDF."""
+    pendientes: List[str] = []
+    for campo, eti in (
+        ("cliente", "Cliente"),
+        ("direccion_obra", "Dirección"),
+        ("no_licencia", "No. Licencia"),
+        ("residente_obra", "Ingeniero Residente"),
+    ):
+        if not limpiar_opcional(proyecto.get(campo)):
+            pendientes.append(f"Dato de cabecera '{eti}': {PENDIENTE}.")
+
+    if total_scanners > total_gpr_radargrama:
+        pendientes.append(
+            f"Radargramas GPR: {total_scanners - total_gpr_radargrama} de {total_scanners} escaneo(s) sin imagen de radargrama disponible ({PENDIENTE})."
+        )
+    if total_scanners > total_gpr_resultados:
+        pendientes.append(
+            f"Resultados GPR en ficha técnica: {total_scanners - total_gpr_resultados} de {total_scanners} escaneo(s) sin resultados numéricos registrados en BD ({PENDIENTE})."
+        )
+
+    sin_nivel = 0
+    sin_ejes = 0
+    sin_dim = 0
+    for v in visitas:
+        for el in v["elementos"]:
+            if not limpiar_opcional(el.get("nivel")):
+                sin_nivel += 1
+            if not limpiar_opcional(el.get("ejes_texto")):
+                sin_ejes += 1
+            if _formatear_dimensiones(el) == PENDIENTE:
+                sin_dim += 1
+    partes_el = []
+    if sin_nivel:
+        partes_el.append(f"{sin_nivel} sin nivel")
+    if sin_ejes:
+        partes_el.append(f"{sin_ejes} sin ejes")
+    if sin_dim:
+        partes_el.append(f"{sin_dim} sin dimensiones")
+    if partes_el:
+        pendientes.append(f"Datos de elementos ({PENDIENTE}): {', '.join(partes_el)}.")
+    return pendientes
+
+
+def _resumen_gpr_portada(total_scanners: int, total_gpr_radargrama: int, total_gpr_resultados: int) -> str:
+    if total_scanners <= 0:
+        return "0 escaneos GPR referenciados en campo"
+    partes = [f"{total_scanners} en campo", f"{total_gpr_radargrama} con radargrama disponible"]
+    if total_gpr_resultados > 0:
+        partes.append(f"{total_gpr_resultados} con resultados registrados")
+    return " · ".join(partes)
+
+
 def _renderizar_portada(
     doc: pymupdf.Document,
     proyecto: Dict[str, Any],
@@ -356,7 +440,9 @@ def _renderizar_portada(
     total_el: int,
     total_fotos: int,
     total_scanners: int,
-    total_gpr_vinc: int,
+    total_gpr_radargrama: int,
+    total_gpr_resultados: int,
+    es_preliminar: bool,
     titulo_doc: str,
 ) -> None:
     page = doc.new_page(width=PAGE_W, height=PAGE_H)
@@ -425,7 +511,7 @@ def _renderizar_portada(
         ("No. Licencia / Referencia:", limpiar_texto(proyecto.get("no_licencia"))),
         ("Ingeniero Residente:", limpiar_texto(proyecto.get("residente_obra"))),
         ("Visitas de campo incluidas:", f"{len(visitas)} visita(s) · {total_el} elementos · {total_fotos} fotos"),
-        ("Escaneos GPR referenciados:", f"{total_scanners} en campo · {total_gpr_vinc} con resultados GPR publicados"),
+        ("Escaneos GPR referenciados:", _resumen_gpr_portada(total_scanners, total_gpr_radargrama, total_gpr_resultados)),
         ("Fecha de emisión:", fecha_hoy_ddmmaaaa()),
     ]
     ry = y + 10
@@ -435,12 +521,12 @@ def _renderizar_portada(
         ry += 20.5
 
     y = card.y1 + 14
-    if total_scanners > total_gpr_vinc or any(not limpiar_opcional(proyecto.get(c)) for c in ("cliente", "direccion_obra")):
+    if es_preliminar:
         aviso = pymupdf.Rect(52, y, PAGE_W - 52, y + 36)
         page.draw_rect(aviso, fill=AMBAR_FONDO, color=(0.85, 0.65, 0.15), width=0.7)
         escribir_texto_ajustado(
             page, pymupdf.Rect(62, y + 7, PAGE_W - 62, y + 32),
-            "ENTREGA PRELIMINAR: Los datos aún no registrados en planos, cabecera o escaneos GPR se muestran explícitamente como 'pendiente de verificar' (Regla de Oro CATDIC).",
+            "ENTREGA PRELIMINAR: Los datos aún no registrados en planos, cabecera, elementos o escaneos GPR se muestran explícitamente como 'pendiente de verificar' (Regla de Oro CATDIC).",
             fontsize=8.0, bold=True, color=AMBAR_TEXTO,
         )
 
@@ -653,8 +739,12 @@ def _dibujar_ficha_elemento(
     paq: Dict[str, Any],
     el: Dict[str, Any],
     imagenes: Dict[str, Tuple[bytes, int, int]],
+    *,
+    img_radargrama: Optional[Tuple[bytes, int, int]] = None,
+    radargrama_es_editado: bool = False,
 ) -> None:
-    """Dibuja una ficha de levantamiento estilo HV dentro del recuadro [y_top, y_top + alto]."""
+    """Dibuja una ficha de levantamiento estilo HV dentro del recuadro [y_top, y_top + alto].
+    Si `img_radargrama` está presente, reserva la mitad inferior a todo ancho para que el radargrama sea legible."""
     x0, x1 = 34.0, PAGE_W - 34.0
     box = pymupdf.Rect(x0, y_top, x1, y_top + alto)
     page.draw_rect(box, fill=BLANCO, color=VERDE_OSCURO, width=0.9)
@@ -685,7 +775,11 @@ def _dibujar_ficha_elemento(
     )
 
     body_y0 = y_top + hdr_h + 6
-    body_y1 = y_top + alto - 6
+    if img_radargrama is not None:
+        # Página completa (1 elemento/página): arriba fotos + datos (~246 pt), abajo radargrama a todo ancho (~366 pt)
+        body_y1 = min(y_top + alto - 374.0, body_y0 + 250.0)
+    else:
+        body_y1 = y_top + alto - 6
     mid_x = x0 + 278.0
 
     # Mitad izquierda: Foto(s) de campo (1 grande o cuadrícula 2x2 hasta 4 fotos)
@@ -733,20 +827,34 @@ def _dibujar_ficha_elemento(
     ry = body_y0
     sc_num = limpiar_opcional(el.get("scanner_num"))
     gpr_list = el.get("gpr") or []
-    if gpr_list:
-        g0 = gpr_list[0]
+    g0 = gpr_list[0] if gpr_list else None
+    if g0 is not None:
         partes_gpr = [f"Escáner #{sc_num or g0.get('scanner_num', '')}"]
+        tiene_res = False
         if g0.get("cantidad_varillas") is not None:
             partes_gpr.append(f"{g0['cantidad_varillas']} varillas")
+            tiene_res = True
         if g0.get("espaciamiento_cm") is not None:
             partes_gpr.append(f"s={g0['espaciamiento_cm']} cm")
+            tiene_res = True
         if g0.get("recubrimiento_cm") is not None:
             partes_gpr.append(f"recub.={g0['recubrimiento_cm']} cm")
-        if g0.get("notas_tecnicas"):
+            tiene_res = True
+        if g0.get("diametro_est_mm") is not None:
+            partes_gpr.append(f"Ø={g0['diametro_est_mm']} mm")
+            tiene_res = True
+        if limpiar_opcional(g0.get("notas_tecnicas")):
             partes_gpr.append(limpiar_opcional(g0["notas_tecnicas"]))
+            tiene_res = True
+        if not tiene_res:
+            if img_radargrama is not None:
+                eti_img = "Radargrama editado adjunto abajo" if radargrama_es_editado else "Radargrama original adjunto abajo"
+                partes_gpr.append(f"{eti_img} (resultados en ficha: {PENDIENTE})")
+            else:
+                partes_gpr.append(f"resultados GPR: {PENDIENTE}")
         gpr_txt = " · ".join(partes_gpr)
     elif sc_num:
-        gpr_txt = f"Escáner #{sc_num} (resultados GPR: {PENDIENTE})"
+        gpr_txt = f"Escáner #{sc_num} (radargrama y resultados GPR: {PENDIENTE})"
     else:
         gpr_txt = "No aplica / sin escáner asignado"
 
@@ -757,19 +865,42 @@ def _dibujar_ficha_elemento(
         ("ESCANEO GPR (ACERO)", gpr_txt),
         ("OBSERVACIONES DE CAMPO", limpiar_opcional(el.get("descripcion")) or "Sin observaciones adicionales."),
     ]
-    espacio_disponible = body_y1 - body_y0
     for lbl, val in bloques:
         if ry >= body_y1 - 14:
             break
-        page.draw_rect(pymupdf.Rect(rx0, ry, rx1, ry + 12.5), fill=VERDE_SUAVE, color=GRIS_BORDE, width=0.35)
-        escribir_texto_ajustado(page, pymupdf.Rect(rx0 + 4, ry + 2.5, rx1 - 4, ry + 12), lbl, fontsize=7.0, bold=True, color=VERDE_OSCURO)
-        ry += 14.0
-        lineas_v = wrap_lineas(val, rx1 - rx0 - 6, fontsize=7.8)
-        h_val = min(44.0, max(14.0, len(lineas_v) * 10.2 + 3.0))
+        page.draw_rect(pymupdf.Rect(rx0, ry, rx1, ry + 12.0), fill=VERDE_SUAVE, color=GRIS_BORDE, width=0.35)
+        escribir_texto_ajustado(page, pymupdf.Rect(rx0 + 4, ry + 2.0, rx1 - 4, ry + 11.5), lbl, fontsize=6.9, bold=True, color=VERDE_OSCURO)
+        ry += 13.0
+        lineas_v = wrap_lineas(val, rx1 - rx0 - 6, fontsize=7.6)
+        max_h = 34.0 if img_radargrama is not None else 44.0
+        h_val = min(max_h, max(13.0, len(lineas_v) * 9.8 + 2.5))
         if ry + h_val > body_y1:
-            h_val = max(12.0, body_y1 - ry)
-        escribir_texto_ajustado(page, pymupdf.Rect(rx0 + 4, ry, rx1 - 4, ry + h_val), val, fontsize=7.8, color=GRIS_TEXTO, lineheight=1.22)
-        ry += h_val + 4.0
+            h_val = max(11.0, body_y1 - ry)
+        escribir_texto_ajustado(page, pymupdf.Rect(rx0 + 4, ry, rx1 - 4, ry + h_val), val, fontsize=7.6, color=GRIS_TEXTO, lineheight=1.2)
+        ry += h_val + 3.0
+
+    # Mitad inferior a todo ancho: Radargrama GPR legible (editado cuando exista; si no, original)
+    if img_radargrama is not None:
+        rad_y0 = body_y1 + 8.0
+        rad_y1 = y_top + alto - 6.0
+        hdr_rad = pymupdf.Rect(x0 + 6, rad_y0, x1 - 6, rad_y0 + 16.0)
+        page.draw_rect(hdr_rad, fill=VERDE_SUAVE, color=VERDE_OSCURO, width=0.5)
+        tipo_img = "IMAGEN EDITADA" if radargrama_es_editado else "IMAGEN ORIGINAL"
+        sc_lbl = sc_num or (str(g0.get("scanner_num") or "") if g0 else "")
+        escribir_texto_ajustado(
+            page, pymupdf.Rect(hdr_rad.x0 + 6, hdr_rad.y0 + 3.5, hdr_rad.x1 - 140, hdr_rad.y1 - 1),
+            f"RADARGRAMA GPR · ESCÁNER #{sc_lbl} ({tipo_img})",
+            fontsize=7.8, bold=True, color=VERDE_OSCURO,
+        )
+        if g0 and g0.get("profundidad_max_cm") is not None:
+            escribir_texto_ajustado(
+                page, pymupdf.Rect(hdr_rad.x1 - 138, hdr_rad.y0 + 3.5, hdr_rad.x1 - 6, hdr_rad.y1 - 1),
+                f"Prof. máx.: {g0['profundidad_max_cm']} cm",
+                fontsize=7.4, color=GRIS_SUAVE, align=pymupdf.TEXT_ALIGN_RIGHT,
+            )
+        rad_rect = pymupdf.Rect(x0 + 6, hdr_rad.y1 + 2.0, x1 - 6, rad_y1)
+        rb, rw, rh = img_radargrama
+        insertar_imagen_ajustada(page, rad_rect, rb, rw, rh, borde_color=VERDE_OSCURO, fondo=BLANCO)
 
 
 def _renderizar_esclerometria(
@@ -832,8 +963,7 @@ def _renderizar_cierre_y_firmas(
     proyecto: Dict[str, Any],
     visitas: List[Dict[str, Any]],
     logo_bytes: Optional[bytes],
-    total_scanners: int,
-    total_gpr_vinc: int,
+    pendientes: List[str],
 ) -> None:
     page = doc.new_page(width=PAGE_W, height=PAGE_H)
     _dibujar_marco_hv(page, logo_bytes, proyecto.get("nombre"), "OBSERVACIONES, PENDIENTES Y FIRMAS")
@@ -867,40 +997,43 @@ def _renderizar_cierre_y_firmas(
         )
         y += 24.0
     else:
-        for item in hallazgos_items[:14]:
+        for item in hallazgos_items[:12]:
             lineas = wrap_lineas(f"- {item}", PAGE_W - 84, fontsize=8.0)
-            h_it = min(34.0, len(lineas) * 10.5 + 3)
+            h_it = min(32.0, len(lineas) * 10.2 + 3)
             escribir_texto_ajustado(page, pymupdf.Rect(40, y, PAGE_W - 40, y + h_it), f"- {item}", fontsize=8.0, color=GRIS_TEXTO)
             y += h_it + 2.0
-        if len(hallazgos_items) > 14:
+        if len(hallazgos_items) > 12:
             escribir_texto_ajustado(
                 page, pymupdf.Rect(40, y, PAGE_W - 40, y + 16),
-                f"... y {len(hallazgos_items) - 14} observación(es) adicional(es) detalladas en las fichas.",
+                f"... y {len(hallazgos_items) - 12} observación(es) adicional(es) detalladas en las fichas.",
                 fontsize=7.8, color=GRIS_SUAVE,
             )
             y += 18.0
 
     y += 10.0
-    pendientes: List[str] = []
-    for campo, eti in (("cliente", "Cliente"), ("direccion_obra", "Dirección"), ("no_licencia", "No. Licencia"), ("residente_obra", "Ingeniero Residente")):
-        if not limpiar_opcional(proyecto.get(campo)):
-            pendientes.append(f"Dato de cabecera '{eti}': {PENDIENTE}.")
-    if total_scanners > total_gpr_vinc:
-        pendientes.append(
-            f"Escaneos GPR: {total_scanners - total_gpr_vinc} de {total_scanners} escaneo(s) aún sin resultados publicados en CATDIC-SUITE ({PENDIENTE})."
-        )
     if pendientes:
-        box_p = pymupdf.Rect(34, y, PAGE_W - 34, y + 22 + len(pendientes) * 15)
+        alturas_p = [max(13.5, len(wrap_lineas(f"- {p_txt}", PAGE_W - 92, fontsize=7.8)) * 10.2 + 2.5) for p_txt in pendientes]
+        box_h = 24.0 + sum(alturas_p)
+        if y + box_h > PAGE_H - 175:
+            page = doc.new_page(width=PAGE_W, height=PAGE_H)
+            _dibujar_marco_hv(page, logo_bytes, proyecto.get("nombre"), "OBSERVACIONES, PENDIENTES Y FIRMAS")
+            y = 76.0
+        box_p = pymupdf.Rect(34, y, PAGE_W - 34, y + box_h)
         page.draw_rect(box_p, fill=AMBAR_FONDO, color=(0.85, 0.65, 0.15), width=0.6)
         escribir_texto_ajustado(page, pymupdf.Rect(42, y + 5, PAGE_W - 42, y + 18), "PUNTOS PENDIENTES ANTES DE ENTREGA DEFINITIVA:", fontsize=8.0, bold=True, color=AMBAR_TEXTO)
-        py = y + 20
-        for p_txt in pendientes:
-            escribir_texto_ajustado(page, pymupdf.Rect(46, py, PAGE_W - 42, py + 14), f"- {p_txt}", fontsize=7.8, color=AMBAR_TEXTO)
-            py += 14.5
-        y = box_p.y1 + 16
+        py = y + 20.0
+        for p_txt, hp in zip(pendientes, alturas_p):
+            escribir_texto_ajustado(page, pymupdf.Rect(46, py, PAGE_W - 42, py + hp), f"- {p_txt}", fontsize=7.8, color=AMBAR_TEXTO, lineheight=1.2)
+            py += hp
+        y = box_p.y1 + 16.0
+
+    if y > PAGE_H - 175:
+        page = doc.new_page(width=PAGE_W, height=PAGE_H)
+        _dibujar_marco_hv(page, logo_bytes, proyecto.get("nombre"), "OBSERVACIONES, PENDIENTES Y FIRMAS")
+        y = 90.0
 
     # Bloque de firmas SIEMPRE EN BLANCO
-    y_firmas = max(y + 20, PAGE_H - 165)
+    y_firmas = max(y + 18, PAGE_H - 165)
     dibujar_bloque_firmas(
         page,
         y_firmas,
@@ -930,12 +1063,14 @@ def generar_informe_levantamiento_pdf(
     estado_obra = datos["estado_obra"]
     visitas = datos["visitas"]
 
-    # Recolectar rutas de imágenes (plantas + fotos de elementos, máx 4 por elemento)
+    # Recolectar rutas de imágenes (plantas + fotos en campo-imagenes, y radargramas en gpr-escaneos)
     rutas_campo: List[str] = []
+    rutas_gpr: List[str] = []
     total_el = 0
     total_fotos = 0
     total_scanners = 0
     total_gpr_vinc = 0
+    total_gpr_resultados = 0
     for v in visitas:
         for pl in v["plantas"]:
             r_pl = str(pl.get("storage_path_marcada") or pl.get("storage_path_original") or "").strip()
@@ -953,10 +1088,33 @@ def generar_informe_levantamiento_pdf(
                 total_scanners += 1
                 if el.get("gpr"):
                     total_gpr_vinc += 1
+                    if any(_gpr_tiene_resultados_humanos(g) for g in el["gpr"]):
+                        total_gpr_resultados += 1
+            ruta_rad, _ = _ruta_radargrama_elemento(el)
+            if ruta_rad:
+                rutas_gpr.append(ruta_rad)
 
     fetch_fn = descargador_imagenes or descargar_imagenes_storage
     imagenes = fetch_fn(rutas_campo, bucket=informes_nube.BUCKET_CAMPO, max_lado=1000, calidad=72)
+    imagenes_gpr = (
+        fetch_fn(rutas_gpr, bucket=informes_nube.BUCKET_GPR, max_lado=1400, calidad=82)
+        if rutas_gpr
+        else {}
+    )
     logo_bytes = cargar_logo_bytes()
+
+    total_gpr_radargrama = 0
+    for v in visitas:
+        for el in v["elementos"]:
+            if limpiar_opcional(el.get("scanner_num")):
+                ruta_rad, _ = _ruta_radargrama_elemento(el)
+                if ruta_rad and ruta_rad in imagenes_gpr:
+                    total_gpr_radargrama += 1
+
+    pendientes = _evaluar_pendientes_levantamiento(
+        proyecto, visitas, total_scanners, total_gpr_radargrama, total_gpr_resultados
+    )
+    es_preliminar = bool(pendientes)
 
     # Elegir imagen de portada (primera planta marcada disponible, o primera foto de campo)
     img_portada = None
@@ -976,25 +1134,46 @@ def generar_informe_levantamiento_pdf(
     try:
         _renderizar_portada(
             doc, proyecto, visitas, logo_bytes, img_portada,
-            total_el, total_fotos, total_scanners, total_gpr_vinc, titulo_doc,
+            total_el, total_fotos, total_scanners, total_gpr_radargrama, total_gpr_resultados,
+            es_preliminar, titulo_doc,
         )
         _renderizar_resumen(doc, proyecto, estado_obra, visitas, logo_bytes)
 
         for idx_v, v in enumerate(visitas, 1):
             _renderizar_planta_y_tabla_visita(doc, proyecto, idx_v, v, logo_bytes, imagenes)
-            # Fichas de levantamiento: 2 por página
+            # Fichas de levantamiento: 1 elemento por página si lleva radargrama GPR legible; 2 por página si no
             elems = v["elementos"]
             paq = v["paquete"]
             sub_ficha = f"FICHAS DE LEVANTAMIENTO · {limpiar_texto(paq.get('nombre_visita'))}"
-            for i in range(0, len(elems), 2):
-                page = doc.new_page(width=PAGE_W, height=PAGE_H)
-                _dibujar_marco_hv(page, logo_bytes, proyecto.get("nombre"), sub_ficha)
-                _dibujar_ficha_elemento(page, 70.0, 322.0, proyecto, paq, elems[i], imagenes)
-                if i + 1 < len(elems):
-                    _dibujar_ficha_elemento(page, 400.0, 322.0, proyecto, paq, elems[i + 1], imagenes)
+            cola_sin_rad: List[Dict[str, Any]] = []
+
+            def _vaciar_sin_rad() -> None:
+                for j in range(0, len(cola_sin_rad), 2):
+                    pg = doc.new_page(width=PAGE_W, height=PAGE_H)
+                    _dibujar_marco_hv(pg, logo_bytes, proyecto.get("nombre"), sub_ficha)
+                    _dibujar_ficha_elemento(pg, 70.0, 322.0, proyecto, paq, cola_sin_rad[j], imagenes)
+                    if j + 1 < len(cola_sin_rad):
+                        _dibujar_ficha_elemento(pg, 400.0, 322.0, proyecto, paq, cola_sin_rad[j + 1], imagenes)
+                cola_sin_rad.clear()
+
+            for el in elems:
+                ruta_rad, es_edit = _ruta_radargrama_elemento(el)
+                img_rad = imagenes_gpr.get(ruta_rad) if ruta_rad else None
+                if img_rad is not None:
+                    _vaciar_sin_rad()
+                    pg = doc.new_page(width=PAGE_W, height=PAGE_H)
+                    _dibujar_marco_hv(pg, logo_bytes, proyecto.get("nombre"), sub_ficha)
+                    _dibujar_ficha_elemento(
+                        pg, 70.0, 664.0, proyecto, paq, el, imagenes,
+                        img_radargrama=img_rad,
+                        radargrama_es_editado=es_edit,
+                    )
+                else:
+                    cola_sin_rad.append(el)
+            _vaciar_sin_rad()
 
         _renderizar_esclerometria(doc, proyecto, estado_obra, logo_bytes)
-        _renderizar_cierre_y_firmas(doc, proyecto, visitas, logo_bytes, total_scanners, total_gpr_vinc)
+        _renderizar_cierre_y_firmas(doc, proyecto, visitas, logo_bytes, pendientes)
 
         enumerar_paginas(
             doc,
@@ -1012,7 +1191,7 @@ def generar_informe_levantamiento_pdf(
     suf_vis = f" - {limpiar_opcional(visitas[0]['paquete'].get('nombre_visita'))}" if len(visitas) == 1 else ""
     nombre_archivo = f"{proy_nom} - LEVANTAMIENTO{suf_vis} - {fecha_slug}.pdf"
     codigo_inf = f"LEV-{proyecto_id}" + (f"-{visitas[0]['paquete']['id']}" if len(visitas) == 1 else "-CONSOLIDADO")
-    estado_inf = "Preliminar" if (total_scanners > total_gpr_vinc) else "Generado"
+    estado_inf = "Preliminar" if es_preliminar else "Generado"
 
     registro = informes_nube.registrar_informe_nube(
         proyecto_id=proyecto_id,
@@ -1034,6 +1213,9 @@ def generar_informe_levantamiento_pdf(
             "plantas": sum(len(v["plantas"]) for v in visitas),
             "escaneos_gpr_campo": total_scanners,
             "escaneos_gpr_vinculados": total_gpr_vinc,
+            "escaneos_gpr_radargramas": total_gpr_radargrama,
+            "escaneos_gpr_resultados": total_gpr_resultados,
+            "pendientes": len(pendientes),
             "paginas": total_paginas,
             "bytes": len(pdf_bytes),
         },

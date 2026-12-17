@@ -88,9 +88,12 @@ def preparar_imagen_jpeg(raw: bytes, max_lado: int = 1000, calidad: int = 72) ->
     try:
         with Image.open(io.BytesIO(raw)) as img:
             img = ImageOps.exif_transpose(img)
-            if img.mode not in ("RGB", "L"):
-                img = img.convert("RGB")
-            elif img.mode == "L":
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                fondo = Image.new("RGB", rgba.size, (255, 255, 255))
+                fondo.paste(rgba, mask=rgba.split()[3])
+                img = fondo
+            elif img.mode != "RGB":
                 img = img.convert("RGB")
             img.thumbnail((max_lado, max_lado), Image.LANCZOS)
             w, h = img.size
